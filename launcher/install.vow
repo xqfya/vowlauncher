@@ -1,0 +1,336 @@
+// Fabric's installer and Minecraft's, in Vow: works out what a version needs,
+// downloads what is missing, checks it, and starts the game.
+
+record Hosts { versions: String, java: String, assets: String, fabric: String, modrinth: String }
+
+/// A file to have. An empty `sha1` or a `size` of -1 is unknown.
+record Get { path: String, url: String, sha1: String, size: Int }
+
+record Plan {
+    files: List<Get>
+    classpath: List<String>
+    natives: List<String>
+    main_class: String
+    jvm: List<String>
+    game: List<String>
+    assets: String
+    java: String
+    kind: String
+}
+record Game { id: String, url: String, sha1: String }
+
+vow get_url(url: String) -> Result<String, String> uses Network, Clock {
+    var status = 0
+    for i in 0..4 {
+        if i > 0 { sleep(400 * i * i) }
+        let r = request("GET", url, "", "")
+        if r.status == 200 { return Ok(r.body.clone()) }
+        status = r.status
+        if status >= 400 && status < 500 && status != 429 { break }
+    }
+    Err(if status == 0 { "Could not reach {url.host()}. Check your connection." } else { "{url.host()} answered with error {status}." })
+}
+vow host(url: String) -> String { url.split("/").nth_text(2) }
+vow nth_text(xs: List<String>, i: Int) -> String { if i < xs.len() { xs[i].clone() } else { "" } }
+
+/// Reads a listing, keeping a copy. One with a known `sha1` never changes, so
+/// the copy is enough; others are asked for again, unless there is no network.
+vow listing(url: String, path: String, sha: String) -> Result<Json, String> uses Network, File, Env, Clock {
+    let kept = read_file(path).text_or_empty()
+    if sha != "" && kept != "" && sha1(kept) == sha { return parse_json(kept) }
+    when get_url(url) {
+        Ok(text) => {
+            if sha != "" && sha1(text) != sha { return Err("{url.host()} sent a damaged file. Try again.") }
+            let j = parse_json(text)?
+            save_file(path, text)?
+            Ok(j)
+        }
+        Err(e) => if kept != "" && sha == "" { parse_json(kept) } else { Err(e) }
+    }
+}
+
+/// Releases from 1.14 on, the ones Fabric supports, newest first.
+vow game_list(root: String, hosts: Hosts) -> Result<List<Game>, String> uses Network, File, Env, Clock {
+    let j = listing(hosts.versions, "{root}/versions/list.json", "")?
+    var out: List<Game> = []
+    for v in j.at("versions").items() {
+        if v.text_at("type") == "release" && v.text_at("releaseTime") >= "2019-04-23" { out.push(Game { id: v.text_at("id"), url: v.text_at("url"), sha1: v.text_at("sha1") }) }
+    }
+    if out.len() == 0 { return Err("Mojang's list of versions was empty.") }
+    Ok(out)
+}
+/// The newest stable Fabric Loader for a version of the game.
+vow newest_loader(root: String, hosts: Hosts, game: String) -> Result<String, String> uses Network, File, Env, Clock {
+    let all = listing("{hosts.fabric}/v2/versions/loader/{game}", "{root}/versions/loaders-{game}.json", "")?.items()
+    for x in all { if x.at("loader").at("stable").truth() { return Ok(x.at("loader").text_at("version")) } }
+    if all.len() > 0 { return Ok(all[0].at("loader").text_at("version")) }
+    Err("Fabric does not support Minecraft {game} yet.")
+}
+
+/// Whether Mojang's `rules` let something through on 64-bit Windows 10 or 11.
+vow allowed(j: Json) -> Bool {
+    if !j.has("rules") { return true }
+    var ok = false
+    for r in j.at("rules").items() {
+        let os = r.at("os")
+        let name = os.text_at("name")
+        let applies = !r.has("features") && (name == "" || name == "windows") && os.text_at("arch") != "x86" && os.text_at("arch") != "arm64" && !os.at("versionRange").has("max")
+        if applies { ok = r.text_at("action") == "allow" }
+    }
+    ok
+}
+/// The arguments in a list of plain and conditional ones.
+vow arguments(j: Json) -> List<String> {
+    var out: List<String> = []
+    for a in j.items() {
+        when a {
+            JString(s) => out.push(s.clone())
+            _ => {
+                if a.allowed() {
+                    let v = a.at("value")
+                    if v.text() != "" { out.push(v.text()) }
+                    for x in v.items() { out.push(x.text()) }
+                }
+            }
+        }
+    }
+    out
+}
+/// "group:name:version[:extra]" as a path in a Maven repository.
+vow maven_path(name: String) -> String {
+    let p = name.split(":")
+    if p.len() < 3 { return "" }
+    "{p[0].replace_all(".", "/")}/{p[1]}/{p[2]}/{p[1]}-{p[2]}{if p.len() > 3 { "-{p[3]}" } else { "" }}.jar"
+}
+/// What two versions of the same library share.
+vow library_key(name: String) -> String {
+    let p = name.split(":")
+    "{p.nth_text(0)}:{p.nth_text(1)}:{p.nth_text(3)}"
+}
+/// Refuses paths that would leave the launcher's folder.
+vow safe_path(p: String) -> Bool {
+    p != "" && !p.contains(":") && !p.contains("\\") && !p.starts_with("/") && !p.split("/").any(|x| x == ".." || x == "")
+}
+vow known_size(j: Json) -> Int { if j.has("size") { j.at("size").number() } else { -1 } }
+
+/// Everything `game` needs, with Fabric unless `loader` is "".
+vow make_plan(root: String, hosts: Hosts, game: String, loader: String) -> Result<Plan, String> uses Network, File, Env, Clock {
+    let games = game_list(root, hosts)?
+    let found = when games.position(|g| g.id == game) { Some(i) => i, None => return Err("Mojang does not list Minecraft {game}.") }
+    let v = listing(games[found].url, "{root}/versions/{game}.json", games[found].sha1)?
+    var p = Plan { files: [], classpath: [], natives: [], main_class: v.text_at("mainClass"), jvm: arguments(v.at("arguments").at("default-user-jvm")), game: arguments(v.at("arguments").at("game")), assets: v.at("assetIndex").text_at("id"), java: "", kind: v.text_at("type") }
+    for a in arguments(v.at("arguments").at("jvm")) { p.jvm.push(a.clone()) }
+
+    // Fabric's libraries come first and replace the game's older ones.
+    var seen: Map<String, Bool> = new_map()
+    if loader != "" {
+        let f = listing("{hosts.fabric}/v2/versions/loader/{game}/{loader}/profile/json", "{root}/versions/fabric-{loader}-{game}.json", "")?
+        p.main_class = f.text_at("mainClass")
+        for a in arguments(f.at("arguments").at("jvm")) { p.jvm.push(a.clone()) }
+        for a in arguments(f.at("arguments").at("game")) { p.game.push(a.clone()) }
+        for l in f.at("libraries").items() {
+            let path = maven_path(l.text_at("name"))
+            if !safe_path(path) { return Err("Fabric listed a library with an odd name.") }
+            seen.insert(library_key(l.text_at("name")), true)
+            p.classpath.push("{root}/libraries/{path}")
+            p.files.push(Get { path: "{root}/libraries/{path}", url: "{l.text_at("url")}{path}", sha1: l.text_at("sha1"), size: known_size(l) })
+        }
+    }
+    for l in v.at("libraries").items() {
+        if !l.allowed() { continue }
+        let d = l.at("downloads")
+        let a = d.at("artifact")
+        let key = library_key(l.text_at("name"))
+        if a.text_at("path") != "" && !seen.contains(key) {
+            seen.insert(key.clone(), true)
+            p.classpath.push(p.want(root, a)?)
+        }
+        // Versions before 1.19 keep Windows libraries in jars of their own.
+        let native = d.at("classifiers").at(l.at("natives").text_at("windows").replace_all("$\{arch\}", "64"))
+        if native.text_at("path") != "" && !seen.contains("native {key}") {
+            seen.insert("native {key}", true)
+            p.natives.push(p.want(root, native)?)
+        }
+    }
+    let c = v.at("downloads").at("client")
+    let jar = "{root}/versions/{game}.jar"
+    p.classpath.push(jar.clone())
+    p.files.push(Get { path: jar, url: c.text_at("url"), sha1: c.text_at("sha1"), size: known_size(c) })
+
+    // The logging setup, which also closes a hole in the game's old Log4j.
+    let log = v.at("logging").at("client")
+    let log_file = log.at("file")
+    if safe_path(log_file.text_at("id")) {
+        let path = "{root}/assets/log_configs/{log_file.text_at("id")}"
+        p.files.push(Get { path: path.clone(), url: log_file.text_at("url"), sha1: log_file.text_at("sha1"), size: known_size(log_file) })
+        p.jvm.push(log.text_at("argument").replace_all("$\{path\}", path))
+    }
+
+    let ai = v.at("assetIndex")
+    if !safe_path(p.assets) { return Err("Mojang's list of game files has an odd name.") }
+    let index = listing(ai.text_at("url"), "{root}/assets/indexes/{p.assets}.json", ai.text_at("sha1"))?
+    when index.at("objects") {
+        JObject(ms) => {
+            var had: Map<String, Bool> = new_map()
+            for m in ms {
+                let h = m.value.text_at("hash")
+                if h.len() != 40 || !safe_path(h) { return Err("Mojang's list of game files is damaged.") }
+                if had.contains(h) { continue }
+                had.insert(h.clone(), true)
+                let at = "{h.slice(0, 2)}/{h}"
+                p.files.push(Get { path: "{root}/assets/objects/{at}", url: "{hosts.assets}/{at}", sha1: h, size: known_size(m.value) })
+            }
+        }
+        _ => return Err("Mojang's list of game files is damaged.")
+    }
+
+    // The Java that Mojang ships with this version.
+    var part = v.at("javaVersion").text_at("component")
+    if part == "" { part = "jre-legacy" }
+    let runs = listing(hosts.java, "{root}/runtime/list.json", "")?.at("windows-x64").at(part).items()
+    if runs.len() == 0 || !safe_path(part) { return Err("Mojang has no Java for this version on Windows.") }
+    let m = runs[0].at("manifest")
+    let java = "{root}/runtime/{part}"
+    when listing(m.text_at("url"), "{root}/runtime/{part}.json", m.text_at("sha1"))?.at("files") {
+        JObject(ms) => {
+            for f in ms {
+                let raw = f.value.at("downloads").at("raw")
+                if raw.text_at("url") == "" { continue }
+                if !safe_path(f.name) { return Err("Mojang's list of Java files has an odd name.") }
+                p.files.push(Get { path: "{java}/{f.name}", url: raw.text_at("url"), sha1: raw.text_at("sha1"), size: known_size(raw) })
+            }
+        }
+        _ => return Err("Mojang's list of Java files is damaged.")
+    }
+    p.java = "{java}/bin/javaw.exe"
+    Ok(p)
+}
+vow want(p: edit Plan, root: String, a: Json) -> Result<String, String> {
+    if !safe_path(a.text_at("path")) { return Err("Mojang listed a library with an odd name.") }
+    let path = "{root}/libraries/{a.text_at("path")}"
+    p.files.push(Get { path: path.clone(), url: a.text_at("url"), sha1: a.text_at("sha1"), size: known_size(a) })
+    Ok(path)
+}
+
+choice Got { Fetched(Int), Lost(String) }
+
+/// Whether the file is there. `deep` reads it all; otherwise its size is enough.
+vow have_file(g: Get, deep: Bool) -> Bool uses File {
+    let size = file_size(g.path)
+    if size < 0 || (g.size >= 0 && size != g.size) { return false }
+    if !deep || g.sha1 == "" { return true }
+    sha1(read_file(g.path).text_or_empty()) == g.sha1
+}
+vow fetch_file(g: Get) -> Result<Unit, String> uses Network, File, Env, Clock {
+    let data = get_url(g.url)?
+    if g.sha1 != "" && sha1(data) != g.sha1 { return Err("{g.url.host()} sent a damaged file. Try again.") }
+    save_file(g.path, data)
+}
+vow fetch_worker(jobs: Channel<Get>, out: Channel<Got>, deep: Bool) uses Network, File, Env, Clock, Thread {
+    while true {
+        when jobs.receive() {
+            Some(g) => {
+                if have_file(g, deep) {
+                    out.send(Fetched(max(0, g.size)))
+                    continue
+                }
+                out.send(when fetch_file(g) { Ok(_) => Fetched(max(0, g.size)), Err(e) => Lost(e) })
+            }
+            None => return
+        }
+    }
+}
+/// Downloads what is missing, sixteen files at a time.
+vow download(files: List<Get>, deep: Bool, notes: Channel<Note>, stop: Channel<Int>) -> Result<Unit, String> uses Network, File, Env, Clock, Thread {
+    let jobs: Channel<Get> = channel(files.len() + 1)
+    let out: Channel<Got> = channel(files.len() + 1)
+    var total = 0
+    var count = 0
+    for g in files {
+        if deep || !have_file(g, false) {
+            total += max(0, g.size)
+            count += 1
+            jobs.send(g.clone())
+        }
+    }
+    jobs.close()
+    if count == 0 { return Ok(unit()) }
+    var workers: List<Task<Unit>> = []
+    for i in 0..min(16, count) { workers.push(spawn fetch_worker(jobs.clone(), out.clone(), deep)) }
+    var done = 0
+    var problem = ""
+    var told = 0
+    for i in 0..count {
+        when out.receive() {
+            Some(g) => when g { Fetched(n) => done += n, Lost(e) => problem = e.clone() }
+            None => {}
+        }
+        if is_some(stop.try_receive()) { problem = "Stopped. What was downloaded is kept." }
+        if problem != "" {
+            while is_some(jobs.try_receive()) {}
+            return Err(problem)
+        }
+        if now_ns() - told > 80000000 {
+            told = now_ns()
+            notes.send(Progress(done, total))
+        }
+    }
+    notes.send(Progress(total, total))
+    Ok(unit())
+}
+
+/// Copies the Windows libraries out of their jars, for older versions.
+vow unpack_natives(p: Plan, folder: String) -> Result<Unit, String> uses File, Env {
+    make_dirs(folder)
+    for jar in p.natives {
+        let zip = read_file(jar)?
+        for e in zip_entries(zip)? {
+            if !e.name.ends_with(".dll") || !safe_path(e.name) { continue }
+            let to = "{folder}/{e.name.split("/").last_text()}"
+            if file_size(to) != e.size { save_file(to, zip_read(zip, e)?)? }
+        }
+    }
+    Ok(unit())
+}
+vow ends_with(s: String, end: String) -> Bool { s.len() >= end.len() && s.has_at(s.len() - end.len(), end) }
+vow last_text(xs: List<String>) -> String { nth_text(xs, xs.len() - 1) }
+
+/// The whole command that starts the game.
+vow game_command(p: Plan, root: String, folder: String, game: String, natives: String, a: Account, memory: Int) -> List<String> {
+    let names = ["auth_player_name", "version_name", "game_directory", "assets_root", "assets_index_name", "auth_uuid", "auth_access_token", "clientid", "auth_xuid", "user_type", "version_type", "natives_directory", "launcher_name", "launcher_version", "classpath", "user_properties"]
+    let values = [a.name.clone(), game.clone(), folder.clone(), "{root}/assets", p.assets.clone(), a.uuid.clone(), a.token.clone(), "", "", "msa", p.kind.clone(), natives.clone(), "vow-launcher", "1", p.classpath.join(";"), "\{\}"]
+    var out = [p.java.clone(), "-Xmx{memory}G"]
+    var rest = p.jvm.clone()
+    rest.push(p.main_class.clone())
+    for x in p.game { rest.push(x.clone()) }
+    for x in rest {
+        var s = x.clone()
+        if s.contains("$\{") { for i, n in names { s = s.replace_all("$\{{n}\}", values[i]) } }
+        out.push(s)
+    }
+    out
+}
+
+/// Installs what is missing and starts the game. Gives a process handle.
+vow install_and_start(notes: Channel<Note>, stop: Channel<Int>, root: String, hosts: Hosts, sv: Services, client: String, account: Account, it: Instance, memory: Int, deep: Bool) -> Result<Int, String> uses Network, File, Env, Clock, Thread, Process {
+    notes.send(Step("Checking your account"))
+    let a = renew(account, client, sv)?
+    if !a.owns { return Err("This account does not own Minecraft: Java Edition.") }
+    when save_account(root, a) {
+        Ok(_) => {}
+        Err(e) => notes.send(Trouble(e))
+    }
+    notes.send(SignedIn(a.clone()))
+    notes.send(Step("Reading what Minecraft {it.game} needs"))
+    let p = make_plan(root, hosts, it.game, it.loader)?
+    notes.send(Step(if deep { "Checking every file" } else { "Downloading Minecraft {it.game}" }))
+    download(p.files, deep, notes, stop)?
+    let natives = "{root}/natives/{it.game}"
+    unpack_natives(p, natives)?
+    let folder = "{root}/instances/{it.folder}"
+    make_dirs("{folder}/mods")
+    notes.send(Step("Starting"))
+    let h = start_process(game_command(p, root, folder, it.game, natives, a, memory), folder, "{folder}/launch.log")
+    if h == 0 { return Err("Windows could not start Java. Use Check files on the Play page.") }
+    Ok(h)
+}

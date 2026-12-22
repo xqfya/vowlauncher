@@ -1,0 +1,130 @@
+// What of a mod's jar Horizon runs: Works, Partly or Doesn't run, with the
+// carried-over mod beside it. Port of Horizon's horizon-port-pack/src/check.rs.
+import "carry.vow"
+import "classes.vow"
+
+record Check {
+    id: String, name: String, version: String, loader: String, license: String
+    /// "works", "partly" or "no".
+    verdict: String
+    summary: String
+    ports: List<String>
+    skipped: List<String>
+    depends: List<String>
+    namespaces: List<String>
+    code: JavaCode
+}
+vow verdict_name(c: Check) -> String { if c.verdict == "works" { "Works" } else if c.verdict == "partly" { "Partly" } else { "Doesn't run" } }
+vow show_check(c: Check) -> Json {
+    JObject([
+        field("mod_id", c.id), field("name", c.name), field("version", c.version), field("loader", c.loader), field("license", c.license), field("verdict", c.verdict), field("summary", c.summary),
+        kv("ports", strs(c.ports)), kv("skipped", strs(c.skipped)), kv("depends", strs(c.depends)), kv("namespaces", strs(c.namespaces)), kv("code", show_code(c.code)),
+    ])
+}
+vow plural(n: Int, one: String, many: String) -> String { "{n} {if n == 1 { one.clone() } else { many.clone() }}" }
+vow add_plural(xs: edit List<String>, n: Int, one: String, many: String) { if n > 0 { xs.push(plural(n, one, many)) } }
+vow first_few(xs: List<String>, n: Int) -> String {
+    var out: List<String> = []
+    for i in 0..min(n, xs.len()) { out.push(xs[i].clone()) }
+    out.join(", ")
+}
+
+vow jar_info(jar: Jar, file: String) -> Result<JarInfo, String> {
+    var tomls: List<String> = []
+    for n in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] { when take jar.file(n) { Some(s) => tomls.push(s), None => {} } }
+    var info = no_info()
+    if tomls.len() > 0 { info = toml_info(tomls)? } else {
+        when jar.file("fabric.mod.json") {
+            Some(s) => { info = fabric_info(s)? }
+            None => when jar.file("mcmod.info") { Some(s) => { info = mcmod_info(s)? }, None => {} }
+        }
+    }
+    if info.version.starts_with("$\{") { info.version = manifest_value(jar.file("META-INF/MANIFEST.MF").unwrap_or(""), "Implementation-Version") }
+    if info.id == "" { info.id = before_end(file, ".{last_part(file, ".")}").unwrap_or(file.clone()) }
+    Ok(info)
+}
+
+/// Checks a jar and carries it over into `out/carry/`; what is left out goes
+/// into `out/outside/`, and `out/check.json` says how it went.
+vow port_jar(data: String, file: String, out: String) -> Result<Check, String> uses File, Env {
+    let jar = open_jar(data)?
+    let info = jar_info(jar, file)?
+    let files = jar.entries.map(|e| e.name.clone())
+    var classes: List<Class> = []
+    for e in jar.entries {
+        if !e.name.ending(".class") || e.size >= 1 << 24 { continue }
+        when take zip_read(jar.data, e) { Ok(s) => { when take parse_class(s) { Some(c) => classes.push(c), None => {} } }, Err(_) => {} }
+    }
+    var c = Check { id: info.id.clone(), name: info.name.clone(), version: info.version.clone(), loader: "", license: info.license.clone(), verdict: "no", summary: "", ports: [], skipped: [], depends: info.depends.clone(), namespaces: [], code: read_code(classes) }
+    for l in ["META-INF/neoforge.mods.toml neoforge", "META-INF/mods.toml forge", "fabric.mod.json fabric", "quilt.mod.json quilt"] {
+        let h = l.split(" ")
+        if c.loader == "" && files.contains(h[0]) { c.loader = h[1].clone() }
+    }
+    make_dirs(out)
+    if old_layout(files) {
+        c.summary = "Made for Minecraft 1.20 or older: Horizon ports mods made for 1.21 and later."
+    } else {
+        when take carry(jar, file, info) {
+            Ok(done) => {
+                judge(edit c, done.report, census(files))
+                c.id = folder_id(info.id)
+                c.namespaces = [c.id.clone()]
+                for n in done.report.namespaces { c.namespaces.push(n.clone()) }
+                remove_dirs("{out}/carry")
+                remove_dirs("{out}/outside")
+                var made_dirs: Map<String, Bool> = new_map()
+                for i, n in done.inside.keys { write_part("{out}/{if done.gone.contains(n) { "outside" } else { "carry" }}/{n}", done.inside.values[i], edit made_dirs)? }
+                for i, n in done.outside.keys { write_part("{out}/outside/{n}", done.outside.values[i], edit made_dirs)? }
+                write_file("{out}/carry-report.json", show_json(show_report(done.report)))?
+            }
+            Err(e) => { c.summary = "Can't be carried over: {e}" }
+        }
+    }
+    write_file("{out}/check.json", show_json(show_check(c)))?
+    Ok(c)
+}
+vow write_part(path: String, text: String, made_dirs: edit Map<String, Bool>) -> Result<Unit, String> uses File {
+    let folder = folder_of(path)
+    if !made_dirs.contains(folder) {
+        make_dirs(folder)
+        made_dirs.insert(folder, true)
+    }
+    write_file(path, text)
+}
+
+vow judge(c: edit Check, r: Report, files: Census) {
+    let recipes = max(0, r.recipes_upgraded - r.recipes_unregistered.len())
+    let loot = max(0, files.loot_tables - r.loot_unregistered.len())
+    let content = r.blocks.len() + r.items + recipes + r.machine_recipes + loot + r.worldgen + files.structures
+    add_plural(edit c.ports, r.blocks.len(), "block", "blocks")
+    add_plural(edit c.ports, r.items, "item", "items")
+    add_plural(edit c.ports, recipes, "recipe", "recipes")
+    add_plural(edit c.ports, r.machine_recipes, "machine recipe", "machine recipes")
+    add_plural(edit c.ports, loot, "loot table", "loot tables")
+    add_plural(edit c.ports, r.worldgen, "worldgen file", "worldgen files")
+    add_plural(edit c.ports, files.textures, "texture", "textures")
+    if r.blocks.len() > 0 { c.ports.push("blocks take the closest vanilla block's shape, hardness and sounds") }
+    add_plural(edit c.skipped, r.blocks_unknown.len(), "block with no vanilla block to copy (left out)", "blocks with no vanilla block to copy (left out)")
+    add_plural(edit c.skipped, r.recipes_unregistered.len(), "recipe for a left-out block", "recipes for left-out blocks")
+    add_plural(edit c.skipped, r.loot_unregistered.len(), "loot table naming a left-out item", "loot tables naming left-out items")
+    add_plural(edit c.skipped, r.recipes_kept.len(), "recipe of a type Horizon doesn't have", "recipes of types Horizon doesn't have")
+    add_plural(edit c.skipped, r.unreadable.len(), "file the game can't read", "files the game can't read")
+    add_plural(edit c.skipped, total(r.types.dropped), "structure processor written in Java", "structure processors written in Java")
+    add_plural(edit c.skipped, total(r.types.unsupported), "worldgen file of a type written in Java", "worldgen files of types written in Java")
+    for i, n in c.code.features {
+        if n == 0 { continue }
+        var line = plural(n, FEATURE_ONE[i], FEATURE_MANY[i])
+        if i == EVENTS { line += " ({first_few(c.code.events, 3)}{if c.code.events.len() > 3 { ", ..." } else { "" }})" }
+        c.skipped.push(line)
+    }
+    if content == 0 {
+        let what = if behaves(c.code) || c.code.classes > 0 { "everything it does is Java code, which Horizon doesn't run" } else { "it has no blocks, items, recipes or worldgen" }
+        c.summary = "Nothing to port: {what}."
+    } else if c.skipped.len() == 0 {
+        c.verdict = "works"
+        c.summary = "Content only: {first_few(c.ports, 3)} port."
+    } else {
+        c.verdict = "partly"
+        c.summary = "{first_few(c.ports, 2)} port; not {first_few(c.skipped, 2)}."
+    }
+}

@@ -1,0 +1,8 @@
+// The launcher's services, played by tests/launcher.py on this computer.
+vow local(path: String) -> String uses Env { "http://127.0.0.1:{env("VOW_TEST_PORT").unwrap_or("1")}{path}" }
+vow local_services() -> Services uses Env {
+    Services { microsoft: local("/ms"), xbox: local("/xbox"), xsts: local("/xsts"), minecraft: local("/mc") }
+}
+vow local_hosts() -> Hosts uses Env {
+    Hosts { versions: local("/list.json"), java: local("/java.json"), assets: local("/objects"), fabric: local("/fabric"), modrinth: local("/modrinth") }
+}

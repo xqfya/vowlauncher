@@ -1,0 +1,1269 @@
+// Turns the Java in a jar into Vow source. Reads the compiled classes, and
+// writes each method as a Vow function. Whatever a method uses from outside the
+// jar (Minecraft, most of Java's library) becomes a call to `needs`, which stops
+// the program and says what was missing.
+
+const JAVA: String = embed("java.vow")
+
+// ---- reading classes ----
+
+record Entry { tag: Int, a: Int, b: Int, text: String }
+record Boot { method: Int, args: List<Int> }
+record JField { name: String, desc: String, flags: Int, value: Int }
+record JMethod { name: String, desc: String, flags: Int, code: Int, size: Int, handlers: Int, vow_name: String }
+record JClass {
+    name: String, parent: String, faces: List<String>, flags: Int
+    pool: List<Entry>, fields: List<JField>, methods: List<JMethod>, boots: List<Boot>
+    data: String
+    /// Its name in Vow, and how many numbers an object of it holds.
+    vow_name: String, ints: Int, floats: Int
+}
+
+vow big(s: String, at: Int, n: Int) -> Int {
+    if at < 0 || at + n > s.len() { return 0 }
+    var v = 0
+    for i in 0..n { v = v * 256 +% (s[at + i] as Int) }
+    v
+}
+vow big_signed(s: String, at: Int, n: Int) -> Int {
+    let v = big(s, at, n)
+    let half = 1 << (n * 8 - 1)
+    if v >= half { v - half * 2 } else { v }
+}
+vow entry(c: JClass, i: Int) -> Entry { if i > 0 && i < c.pool.len() { c.pool[i].clone() } else { Entry { tag: 0, a: 0, b: 0, text: "" } } }
+vow pool_text(c: JClass, i: Int) -> String { if i > 0 && i < c.pool.len() { c.pool[i].text.clone() } else { "" } }
+/// The name a class, string or similar entry points to.
+vow pointed(c: JClass, i: Int) -> String { c.pool_text(c.entry(i).a) }
+
+vow read_class(d: String) -> Option<JClass> {
+    if big(d, 0, 4) != 0xCAFEBABE { return None }
+    var c = JClass { name: "", parent: "", faces: [], flags: 0, pool: [Entry { tag: 0, a: 0, b: 0, text: "" }], fields: [], methods: [], boots: [], data: "", vow_name: "", ints: 0, floats: 0 }
+    var at = 10
+    let count = big(d, 8, 2)
+    while c.pool.len() < count {
+        let tag = big(d, at, 1)
+        var e = Entry { tag: tag, a: big(d, at + 1, 2), b: big(d, at + 3, 2), text: "" }
+        if tag == 1 {
+            if at + 3 + e.a > d.len() { return None }
+            e.text = d.slice(at + 3, at + 3 + e.a)
+            at += 3 + e.a
+        } else if tag == 3 || tag == 4 {
+            e.a = big_signed(d, at + 1, 4)
+            at += 5
+        } else if tag == 5 || tag == 6 {
+            e.a = shift_in(big(d, at + 1, 4), big(d, at + 5, 4))
+            at += 9
+        } else if tag == 15 {
+            e.a = big(d, at + 1, 1)
+            e.b = big(d, at + 2, 2)
+            at += 4
+        } else if tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20 {
+            at += 3
+        } else if tag >= 9 && tag <= 18 {
+            at += 5
+        } else {
+            return None
+        }
+        c.pool.push(e)
+        // Numbers of 64 bits take two places.
+        if tag == 5 || tag == 6 { c.pool.push(Entry { tag: 0, a: 0, b: 0, text: "" }) }
+    }
+    c.flags = big(d, at, 2)
+    c.name = c.pointed(big(d, at + 2, 2))
+    c.parent = c.pointed(big(d, at + 4, 2))
+    let faces = big(d, at + 6, 2)
+    at += 8
+    for i in 0..faces { c.faces.push(c.pointed(big(d, at + i * 2, 2))) }
+    at += faces * 2
+    for kind in 0..2 {
+        let n = big(d, at, 2)
+        at += 2
+        for i in 0..n {
+            if at + 8 > d.len() { return None }
+            let flags = big(d, at, 2)
+            let name = c.pool_text(big(d, at + 2, 2))
+            let desc = c.pool_text(big(d, at + 4, 2))
+            let extras = big(d, at + 6, 2)
+            at += 8
+            var value = 0
+            var code = -1
+            var size = 0
+            var handlers = 0
+            for x in 0..extras {
+                let what = c.pool_text(big(d, at, 2))
+                if what == "ConstantValue" { value = big(d, at + 6, 2) }
+                if what == "Code" {
+                    size = big(d, at + 10, 4)
+                    code = at + 14
+                    handlers = big(d, code + size, 2)
+                    if code + size > d.len() { return None }
+                }
+                at += 6 + big(d, at + 2, 4)
+            }
+            if kind == 0 { c.fields.push(JField { name: name, desc: desc, flags: flags, value: value }) } else { c.methods.push(JMethod { name: name, desc: desc, flags: flags, code: code, size: size, handlers: handlers, vow_name: "" }) }
+        }
+    }
+    let extras = big(d, at, 2)
+    at += 2
+    for x in 0..extras {
+        if c.pool_text(big(d, at, 2)) == "BootstrapMethods" {
+            var p = at + 8
+            for i in 0..big(d, at + 6, 2) {
+                var b = Boot { method: big(d, p, 2), args: [] }
+                let n = big(d, p + 2, 2)
+                for k in 0..n { b.args.push(big(d, p + 4 + k * 2, 2)) }
+                p += 4 + n * 2
+                c.boots.push(b)
+            }
+        }
+        at += 6 + big(d, at + 2, 4)
+    }
+    if at > d.len() { return None }
+    c.data = d.clone()
+    Some(c)
+}
+vow shift_in(high: Int, low: Int) -> Int { ((high as U64) << 32 | (low as U64)) as% Int }
+
+// ---- what is in the jar ----
+
+record Found { class: Int, method: Int }
+record World {
+    classes: List<JClass>
+    by_name: Map<String, Int>
+    /// The classes directly under each one.
+    under: List<List<Int>>
+    methods: Map<String, Int>
+    /// "Class.name desc" to where the field is, as Vow.
+    places: Map<String, String>
+    ints: Int
+    floats: Int
+    consts: String
+}
+const FIRST: Int = 10
+
+vow word(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() { out.push(if is_alpha(s[i]) || is_digit(s[i]) { s[i] } else { '_' }) }
+    out
+}
+vow is_float(desc: String) -> Bool { desc == "F" || desc == "D" }
+
+vow make_world(found: take List<JClass>) -> World {
+    var w = World { classes: found, by_name: new_map(), under: [], methods: new_map(), places: new_map(), ints: 0, floats: 0, consts: "" }
+    var names: Map<String, Int> = new_map()
+    for i in 0..w.classes.len() {
+        w.by_name.insert(w.classes[i].name.clone(), i)
+        w.under.push([])
+        // Unique even where capitals do not count, as in Windows file names.
+        var name = "j_{word(w.classes[i].name)}"
+        // Windows does not take long file names.
+        if name.len() > 90 { name = "{name.slice(0, 80)}_{i}" }
+        if names.contains(lower(name)) { name = "{name}_{i}" }
+        names.insert(lower(name), i)
+        w.classes[i].vow_name = name
+        var used: Map<String, Int> = new_map()
+        for k in 0..w.classes[i].methods.len() {
+            var m = "{w.classes[i].vow_name}__{word(w.classes[i].methods[k].name)}"
+            if used.contains(m) { m = "{m}_{k}" }
+            used.insert(m.clone(), k)
+            w.classes[i].methods[k].vow_name = m
+            w.methods.insert("{w.classes[i].name}.{w.classes[i].methods[k].name}{w.classes[i].methods[k].desc}", k)
+        }
+    }
+    for i in 0..w.classes.len() {
+        var above = w.classes[i].faces.clone()
+        above.push(w.classes[i].parent.clone())
+        for a in above {
+            when w.by_name.get(a) { Some(p) => if p != i { w.under[p].push(i) }, None => {} }
+        }
+    }
+    var done = filled(w.classes.len(), 0)
+    for i in 0..w.classes.len() { w.lay_out(i, edit done) }
+    w
+}
+/// Gives the fields of a class their places, after those of the class above.
+vow lay_out(w: edit World, i: Int, done: edit List<Int>) {
+    if done[i] != 0 { return }
+    done[i] = 1
+    when w.by_name.get(w.classes[i].parent) {
+        Some(p) => {
+            w.lay_out(p, edit done)
+            w.classes[i].ints = w.classes[p].ints
+            w.classes[i].floats = w.classes[p].floats
+        }
+        // An enum's name and number.
+        None => if w.classes[i].parent == "java/lang/Enum" { w.classes[i].ints = 2 }
+    }
+    let fields = w.classes[i].fields.clone()
+    let owner = w.classes[i].vow_name.clone()
+    for k, f in fields {
+        let c = "K{owner.slice(1, owner.len())}__{word(f.name)}_{k}"
+        let part = if is_float(f.desc) { "floats" } else { "ints" }
+        var slot = 0
+        if f.flags & 8 != 0 {
+            if is_float(f.desc) {
+                slot = w.floats
+                w.floats += 1
+            } else {
+                slot = w.ints
+                w.ints += 1
+            }
+        } else if is_float(f.desc) {
+            slot = w.classes[i].floats
+            w.classes[i].floats += 1
+        } else {
+            slot = w.classes[i].ints
+            w.classes[i].ints += 1
+        }
+        w.consts += "const {c}: Int = {slot}\n"
+        w.places.insert("{w.classes[i].name}.{f.name} {f.desc}", "{part}[{c}]")
+    }
+}
+/// The class and interfaces to look in, nearest first.
+vow lineage(w: World, class: String) -> List<Int> {
+    var out: List<Int> = []
+    var todo: List<String> = [class.clone()]
+    var i = 0
+    while i < todo.len() && i < 500 {
+        when w.by_name.get(todo[i]) {
+            Some(c) => if !out.contains(c) {
+                out.push(c)
+                // The classes above come before any interface.
+                todo.push(w.classes[c].parent.clone())
+                for f in w.classes[c].faces { todo.push(f.clone()) }
+            }
+            None => {}
+        }
+        i += 1
+    }
+    var sorted = out.filter(|c| w.classes[c].flags & 512 == 0)
+    for c in out { if w.classes[c].flags & 512 != 0 { sorted.push(c) } }
+    sorted
+}
+vow find_method(w: World, class: String, name: String, desc: String) -> Option<Found> {
+    var abstract_one: Option<Found> = None
+    for c in w.lineage(class) {
+        when w.methods.get("{w.classes[c].name}.{name}{desc}") {
+            Some(m) => {
+                if w.classes[c].methods[m].code >= 0 { return Some(Found { class: c, method: m }) }
+                if !is_some(abstract_one) { abstract_one = Some(Found { class: c, method: m }) }
+            }
+            None => {}
+        }
+    }
+    abstract_one
+}
+vow find_place(w: World, class: String, name: String, desc: String) -> Option<Found> {
+    for c in w.lineage(class) { if w.places.contains("{w.classes[c].name}.{name} {desc}") { return Some(Found { class: c, method: 0 }) } }
+    None
+}
+vow has_setup(w: World, c: Int) -> Bool { w.classes[c].methods.any(|m| m.name == "<clinit>") }
+
+// ---- one method ----
+
+/// Something on Java's stack: Vow that gives it, without side effects. Kinds:
+/// I int, J long, F float, D double, A object.
+record Item { code: String, kind: U8 }
+record Block { at: Int, stack: String, code: String }
+
+record Conv {
+    class: Int
+    out: String
+    stack: List<Item>
+    temps: Int
+    /// Variables of the method: name and first value.
+    vars: List<String>
+    missing: List<String>
+    calls: Map<String, Int>
+    failed: String
+}
+
+vow fails(c: edit Conv, why: String) { if c.failed == "" { c.failed = why.clone() } }
+vow line(c: edit Conv, s: String) { c.out += "{s}\n" }
+vow put(c: edit Conv, code: String, kind: U8) { c.stack.push(Item { code: code.clone(), kind: kind }) }
+vow temp(c: edit Conv, code: String) -> String {
+    c.temps += 1
+    c.line("let t{c.temps} = {code}")
+    "t{c.temps}"
+}
+/// Works something out now and puts the result on the stack.
+vow put_now(c: edit Conv, code: String, kind: U8) {
+    let t = c.temp(code)
+    c.put(t, kind)
+}
+vow take_item(c: edit Conv) -> Item {
+    when c.stack.pop() {
+        Some(i) => i
+        None => {
+            c.fails("the stack does not add up")
+            Item { code: "0", kind: 'I' }
+        }
+    }
+}
+vow take_code(c: edit Conv) -> String { c.take_item().code.clone() }
+vow take_int(c: edit Conv) -> String {
+    let i = c.take_item()
+    if i.kind == 'F' || i.kind == 'D' { c.fails("a number is of the wrong kind") }
+    i.code.clone()
+}
+vow take_float(c: edit Conv) -> String {
+    let i = c.take_item()
+    if i.kind != 'F' && i.kind != 'D' { c.fails("a number is of the wrong kind") }
+    i.code.clone()
+}
+vow lacks(c: edit Conv, what: String) { if !c.missing.contains(what) { c.missing.push(what.clone()) } }
+/// Puts the result of something that is not in the jar on the stack.
+vow put_missing(c: edit Conv, what: String, kind: U8) {
+    c.lacks(what)
+    let name = quote_vow(what)
+    if kind == 'V' { c.line("needs({name})") } else { c.put_now("{if kind == 'F' || kind == 'D' { "needs_float" } else { "needs" }}({name})", kind) }
+}
+vow variable(c: edit Conv, name: String, start: String) {
+    let v = "var {name} = {start}"
+    if !c.vars.any(|x| x.starts_with("var {name} =")) { c.vars.push(v) }
+}
+vow local_name(n: Int, kind: U8) -> String { if kind == 'F' || kind == 'D' { "f{n}_" } else { "i{n}_" } }
+vow load(c: edit Conv, n: Int, kind: U8) {
+    let name = local_name(n, kind)
+    c.variable(name, if kind == 'F' || kind == 'D' { "0.0" } else { "0" })
+    c.put(name, kind)
+}
+/// Before a variable changes, keeps the old value for what is on the stack.
+vow keep_old(c: edit Conv, name: String) {
+    for i in 0..c.stack.len() {
+        if c.stack[i].code.contains(name) {
+            let code = c.stack[i].code.clone()
+            c.stack[i].code = c.temp(code)
+        }
+    }
+}
+vow store(c: edit Conv, n: Int, kind: U8) {
+    let code = if kind == 'F' || kind == 'D' { c.take_float() } else { c.take_int() }
+    let name = local_name(n, kind)
+    c.variable(name, if kind == 'F' || kind == 'D' { "0.0" } else { "0" })
+    c.keep_old(name)
+    c.line("{name} = {code}")
+}
+
+vow quote_vow(s: String) -> String {
+    var out = "\""
+    var i = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == 0xC0 && i + 1 < s.len() && s[i + 1] == 0x80 {
+            out += "\\0"
+            i += 1
+        } else if b == 0xED && i + 5 < s.len() && s[i + 1] >= 0xA0 && s[i + 3] == 0xED {
+            // Java writes large characters as two halves of three bytes each.
+            let v = 0x10000 + ((s[i + 1] as Int & 15) << 16 | (s[i + 2] as Int & 63) << 10) + ((s[i + 4] as Int & 15) << 6 | (s[i + 5] as Int & 63))
+            out.push((0xF0 | v >> 18) as U8)
+            out.push((0x80 | (v >> 12 & 63)) as U8)
+            out.push((0x80 | (v >> 6 & 63)) as U8)
+            out.push((0x80 | (v & 63)) as U8)
+            i += 5
+        } else if b == 0xED && i + 2 < s.len() && s[i + 1] >= 0xA0 {
+            out += "?"
+            i += 2
+        } else if b == '\n' {
+            out += "\\n"
+        } else if b == '\t' {
+            out += "\\t"
+        } else if b == '\r' {
+            out += "\\r"
+        } else {
+            if b == '"' || b == '\\' || b == '\{' || b == '\}' { out.push('\\') }
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push('"')
+    out
+}
+vow whole(n: Int) -> String {
+    if n == 0 - 9223372036854775807 - 1 { return "(-9223372036854775807 - 1)" }
+    if n < 0 { "({n})" } else { "{n}" }
+}
+vow fraction(x: Float, bits: Int) -> String {
+    let s = "{x}"
+    if s.contains("e") || s.contains("n") { return "bits_float({whole(bits)})" }
+    if x < 0.0 || s.starts_with("-") { "({s})" } else { s }
+}
+/// The 64-bit form of a 32-bit number's bits.
+vow widen(bits: Int) -> Int {
+    let b = bits & 0xFFFFFFFF
+    let sign = b >> 31
+    let e = b >> 23 & 255
+    let m = b & 0x7FFFFF
+    if e == 255 { return shift_in(sign << 31 | 0x7FF00000 | m >> 3, (m & 7) << 29) }
+    if e == 0 && m == 0 { return shift_in(sign << 31, 0) }
+    if e == 0 {
+        var top = 0
+        var x = m
+        while x & 0x800000 == 0 {
+            x = x << 1
+            top += 1
+        }
+        let k = x & 0x7FFFFF
+        return shift_in(sign << 31 | (897 - top) << 20 | k >> 3, (k & 7) << 29)
+    }
+    shift_in(sign << 31 | (e + 896) << 20 | m >> 3, (m & 7) << 29)
+}
+
+/// The kinds of a method's parameters, then its result after a space.
+vow kinds(desc: String) -> String {
+    var out = ""
+    var i = 1
+    while i < desc.len() {
+        let b = desc[i]
+        if b == ')' {
+            out.push(' ')
+            i += 1
+            continue
+        }
+        var array = false
+        while i < desc.len() && desc[i] == '[' {
+            array = true
+            i += 1
+        }
+        if i < desc.len() && desc[i] == 'L' { while i < desc.len() && desc[i] != ';' { i += 1 } }
+        out.push(if array || b == 'L' { 'A' } else if b == 'B' || b == 'S' || b == 'C' || b == 'Z' { 'I' } else { b })
+        i += 1
+    }
+    out
+}
+vow vow_type(kind: U8) -> String { if kind == 'F' || kind == 'D' { "Float" } else { "Int" } }
+
+vow constant(c: edit Conv, w: World, i: Int) {
+    let e = w.classes[c.class].entry(i)
+    when e.tag {
+        3 => c.put(whole(e.a), 'I')
+        5 => c.put(whole(e.a), 'J')
+        4 => {
+            let bits = widen(e.a)
+            c.put(fraction(bits_float(bits), bits), 'F')
+        }
+        6 => c.put(fraction(bits_float(e.a), e.a), 'D')
+        8 => c.put_now("h.literal({quote_vow(w.classes[c.class].pool_text(e.a))})", 'A')
+        _ => c.put_missing("a class object", 'A')
+    }
+}
+/// Makes sure a class has run its setup before it is used.
+vow set_up(c: edit Conv, w: World, class: Int) {
+    if class != c.class && w.needs_setup(class) { c.line("{w.classes[class].vow_name}_ready(edit h)") }
+}
+vow needs_setup(w: World, class: Int) -> Bool {
+    for c in w.lineage(w.classes[class].name) { if w.classes[c].flags & 512 == 0 && w.has_setup(c) { return true } }
+    w.has_setup(class)
+}
+
+vow field_op(c: edit Conv, w: World, op: Int, at: Int) {
+    let r = w.classes[c.class].entry(at)
+    let owner = w.classes[c.class].pointed(r.a)
+    let nt = w.classes[c.class].entry(r.b)
+    let name = w.classes[c.class].pool_text(nt.a)
+    let desc = w.classes[c.class].pool_text(nt.b)
+    let kind = kinds("({desc})V")[0]
+    let value = if op == 179 || op == 181 { if is_float(desc) { c.take_float() } else { c.take_int() } } else { "" }
+    let object = if op >= 180 { c.take_int() } else { "" }
+    when w.find_place(owner, name, desc) {
+        Some(f) => {
+            let place = w.places.get("{w.classes[f.class].name}.{name} {desc}").unwrap_or("")
+            if op < 180 { c.set_up(w, f.class) }
+            let full = if op < 180 { "h.{place}" } else { "h.objs[{object}].{place}" }
+            if value == "" { c.put_now(full, kind) } else { c.line("{full} = {value}") }
+        }
+        None => {
+            if owner == "java/lang/System" && name == "out" {
+                c.put("0", 'A')
+            } else {
+                c.put_missing("{owner}.{name}", if value == "" { kind } else { 'V' })
+            }
+        }
+    }
+}
+
+vow show_as(kind: String, code: String) -> String {
+    when kind {
+        "Z" => "show_bool({code})"
+        "C" => "show_char({code})"
+        "D" => "show_double({code})"
+        "I" => "show_int({code})"
+        "S" => "show_int({code})"
+        "B" => "show_int({code})"
+        "J" => "show_int({code})"
+        "Ljava/lang/String;" => "h.show_text({code})"
+        _ => ""
+    }
+}
+/// The first type in a descriptor's parameters.
+vow first_type(desc: String) -> String {
+    var i = 1
+    while i < desc.len() && desc[i] == '[' { i += 1 }
+    if i < desc.len() && desc[i] == 'L' { while i < desc.len() && desc[i] != ';' { i += 1 } }
+    desc.slice(1, min(desc.len(), i + 1))
+}
+
+/// The parts of Java's own library that have a Vow version. False if this is
+/// not one of them. `a` holds the object, if any, and the arguments.
+vow library(c: edit Conv, owner: String, name: String, desc: String, a: List<String>) -> Bool {
+    let t = first_type(desc)
+    let key = "{owner}.{name}"
+    if key == "java/lang/Object.<init>" || key == "java/lang/Record.<init>" { return true }
+    if key == "java/lang/Enum.<init>" {
+        c.line("h.objs[{a[0]}].ints[0] = {a[1]}")
+        c.line("h.objs[{a[0]}].ints[1] = {a[2]}")
+        return true
+    }
+    if name == "clone" && owner.starts_with("[") {
+        c.put_now("h.copy_object({a[0]})", 'A')
+        return true
+    }
+    if key == "java/lang/System.arraycopy" {
+        c.line("h.array_copy({a.join(", ")})")
+        return true
+    }
+    if key == "java/io/PrintStream.println" {
+        let s = if desc == "()V" { "\"\"" } else { show_as(t, a[1]) }
+        if s != "" { c.line("print({s})") }
+        return s != ""
+    }
+    if owner == "java/lang/Math" || owner == "java/lang/StrictMath" {
+        let kind = t[0]
+        if name == "abs" || name == "max" || name == "min" {
+            let whole_one = kind == 'I' || kind == 'J'
+            let code = if name != "abs" { if whole_one { "{name}({a.join(", ")})" } else { "float_{name}({a.join(", ")})" } } else if kind == 'I' { "i32(abs({a[0]}))" } else if kind == 'J' { "(if {a[0]} < 0 \{ 0 -% {a[0]} \} else \{ {a[0]} \})" } else { "abs({a[0]})" }
+            c.put(code, kind)
+            return true
+        }
+        if t == "D" && ["sqrt", "floor", "sin", "cos", "pow"].contains(name) {
+            c.put("{name}({a.join(", ")})", 'D')
+            return true
+        }
+        if t == "D" && name == "ceil" {
+            c.put("(-floor(-{a[0]}))", 'D')
+            return true
+        }
+        return false
+    }
+    if owner == "java/lang/String" {
+        let code = when "{name}{desc}" {
+            "length()I" => "h.text_length({a[0]})"
+            "charAt(I)C" => "h.char_at({a[0]}, {a[1]})"
+            "isEmpty()Z" => "(if h.objs[real({a[0]})].text == \"\" \{ 1 \} else \{ 0 \})"
+            "equals(Ljava/lang/Object;)Z" => "h.same_text({a[0]}, {a[1]})"
+            "hashCode()I" => "h.text_hash({a[0]})"
+            _ => ""
+        }
+        if code != "" {
+            c.put_now(code, 'I')
+            return true
+        }
+        let made = when "{name}{desc}" {
+            "concat(Ljava/lang/String;)Ljava/lang/String;" => "h.show_text(real({a[0]})) + h.show_text(real({a[1]}))"
+            "substring(II)Ljava/lang/String;" => "h.substring({a[0]}, {a[1]}, max(0, {a[2]}))"
+            "substring(I)Ljava/lang/String;" => "h.substring({a[0]}, {a[1]}, -1)"
+            "toString()Ljava/lang/String;" => "h.show_text(real({a[0]}))"
+            _ => if name == "valueOf" && t.len() == 1 { show_as(t, a[0]) } else { "" }
+        }
+        if made == "" { return false }
+        let s = c.temp(made)
+        c.put_now("h.new_text({s})", 'A')
+        return true
+    }
+    if owner == "java/lang/StringBuilder" {
+        if name == "<init>" {
+            // Its text starts empty; `new` made it.
+            if desc == "(Ljava/lang/String;)V" {
+                let s = c.temp("h.show_text(real({a[1]}))")
+                c.line("h.append({a[0]}, {s})")
+            }
+            return desc == "()V" || desc == "(I)V" || desc == "(Ljava/lang/String;)V"
+        }
+        if name == "append" && !desc.starts_with("(Ljava/lang/String;I") && !desc.starts_with("([") {
+            let code = show_as(t, a[1])
+            if code == "" || a.len() != 2 { return false }
+            let s = c.temp(code)
+            c.line("h.append({a[0]}, {s})")
+            c.put(a[0], 'A')
+            return true
+        }
+        if name == "toString" {
+            let s = c.temp("h.show_text(real({a[0]}))")
+            c.put_now("h.new_text({s})", 'A')
+            return true
+        }
+        if name == "length" {
+            c.put_now("h.text_length({a[0]})", 'I')
+            return true
+        }
+    }
+    false
+}
+
+vow call_op(c: edit Conv, w: World, op: Int, at: Int) {
+    let r = w.classes[c.class].entry(at)
+    let nt = w.classes[c.class].entry(r.b)
+    let owner = w.classes[c.class].pointed(r.a)
+    let name = w.classes[c.class].pool_text(nt.a)
+    let desc = w.classes[c.class].pool_text(nt.b)
+    let shape = kinds(desc).split(" ")
+    if shape.len() != 2 || shape[1].len() != 1 {
+        c.fails("a call is not readable")
+        return
+    }
+    let result = shape[1][0]
+    var a: List<String> = []
+    for i in 0..shape[0].len() { a.push(if shape[0][shape[0].len() - 1 - i] == 'F' || shape[0][shape[0].len() - 1 - i] == 'D' { c.take_float() } else { c.take_int() }) }
+    if op != 184 { a.push(c.take_int()) }
+    a.reverse()
+    when w.find_method(owner, name, desc) {
+        Some(f) => {
+            // `super` and private calls, constructors and statics go straight there.
+            let m = w.classes[f.class].methods[f.method].clone()
+            let direct = op == 183 || op == 184 || m.flags & 2 != 0
+            if op == 184 { c.set_up(w, f.class) }
+            var target = m.vow_name.clone()
+            if !direct {
+                let k = w.by_name.get(owner).unwrap_or(0)
+                target = "{w.classes[k].vow_name}__to_{m.vow_name}"
+                c.calls.insert("{owner} {name} {desc}", 1)
+            }
+            let code = "{target}({if a.len() > 0 { "edit h, " } else { "edit h" }}{a.join(", ")})"
+            if result == 'V' { c.line(code) } else { c.put_now(code, result) }
+        }
+        None => {
+            // Inside an enum, `name` and `ordinal` are fields.
+            let parent = when w.by_name.get(owner) { Some(k) => w.classes[k].parent.clone(), None => owner.clone() }
+            if parent == "java/lang/Enum" && (name == "ordinal" || name == "name") {
+                c.put_now("h.objs[{a[0]}].ints[{if name == "name" { 0 } else { 1 }}]", result)
+                return
+            }
+            if !c.library(owner, name, desc, a) { c.put_missing("{owner}.{name}", result) }
+        }
+    }
+}
+
+/// Text put together with `+`, which Java leaves to a helper of its own.
+vow dynamic_op(c: edit Conv, w: World, at: Int) {
+    let e = w.classes[c.class].entry(at)
+    let nt = w.classes[c.class].entry(e.b)
+    let name = w.classes[c.class].pool_text(nt.a)
+    let desc = w.classes[c.class].pool_text(nt.b)
+    let shape = kinds(desc).split(" ")
+    if shape.len() != 2 || shape[1] == "" {
+        c.fails("a call is not readable")
+        return
+    }
+    var types: List<String> = []
+    var rest = desc.clone()
+    while rest.len() > 1 && rest[1] != ')' {
+        let t = first_type(rest)
+        types.push(t.clone())
+        rest = "({rest.slice(1 + t.len(), rest.len())}"
+    }
+    var a: List<String> = []
+    for i in 0..shape[0].len() { a.push(c.take_code()) }
+    a.reverse()
+    if name == "makeConcatWithConstants" && e.a < w.classes[c.class].boots.len() && w.classes[c.class].boots[e.a].args.len() == 1 {
+        let recipe = w.classes[c.class].pointed(w.classes[c.class].boots[e.a].args[0])
+        var parts: List<String> = []
+        var plain = ""
+        var n = 0
+        var ok = true
+        for i in 0..recipe.len() {
+            if recipe[i] == 1 {
+                if plain != "" { parts.push(quote_vow(plain)) }
+                plain = ""
+                let s = if n < types.len() { show_as(types[n], a[n]) } else { "" }
+                ok = ok && s != ""
+                parts.push(s)
+                n += 1
+            } else {
+                ok = ok && recipe[i] != 2
+                plain.push(recipe[i])
+            }
+        }
+        if plain != "" { parts.push(quote_vow(plain)) }
+        if ok && parts.len() > 0 {
+            let s = c.temp(parts.join(" + "))
+            c.put_now("h.new_text({s})", 'A')
+            return
+        }
+    }
+    c.put_missing(if name == "makeConcatWithConstants" { "toString of an object" } else { "a lambda" }, shape[1][0])
+}
+
+/// How long the instruction at `p` is, with `start` where the code begins.
+vow step_size(d: String, start: Int, p: Int) -> Int {
+    let op = big(d, start + p, 1)
+    if op == 170 || op == 171 {
+        let base = p + 4 - p % 4
+        let n = if op == 170 { big_signed(d, start + base + 8, 4) - big_signed(d, start + base + 4, 4) + 1 } else { big_signed(d, start + base + 4, 4) * 2 }
+        if n < 0 || n > 100000 { return -1 }
+        return base - p + (if op == 170 { 12 } else { 8 }) + n * 4
+    }
+    if op == 196 { return if big(d, start + p + 1, 1) == 132 { 6 } else { 4 } }
+    if op == 16 || op == 18 || (op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op == 169 || op == 188 { return 2 }
+    if op == 17 || op == 19 || op == 20 || op == 132 || (op >= 153 && op <= 168) || (op >= 178 && op <= 184) || op == 187 || op == 189 || op == 192 || op == 193 || op == 198 || op == 199 { return 3 }
+    if op == 197 { return 4 }
+    if op == 185 || op == 186 || op == 200 || op == 201 { return 5 }
+    1
+}
+
+/// Leaves what is on the stack where the next block looks for it.
+vow leave(c: edit Conv) -> String {
+    var shape = ""
+    for i in 0..c.stack.len() {
+        let it = c.stack[i].clone()
+        let float = it.kind == 'F' || it.kind == 'D'
+        let name = if float { "s{i}f" } else { "s{i}i" }
+        c.variable(name, if float { "0.0" } else { "0" })
+        c.line("{name} = {it.code}")
+        shape.push(it.kind)
+    }
+    shape
+}
+vow go_to(blocks: edit List<Block>, at: Int, shape: String, c: edit Conv) {
+    when blocks.position(|b| b.at == at) {
+        Some(i) => {
+            var same = blocks[i].stack.len() == shape.len()
+            if same { for k in 0..shape.len() { same = same && (shape[k] == 'F' || shape[k] == 'D') == (blocks[i].stack[k] == 'F' || blocks[i].stack[k] == 'D') } }
+            if !same { c.fails("two ways to one place do not agree") }
+        }
+        None => blocks.push(Block { at: at, stack: shape.clone(), code: "" })
+    }
+}
+
+vow two_ints(c: edit Conv, before: String, middle: String, after: String, kind: U8) {
+    let b = c.take_int()
+    let a = c.take_int()
+    c.put("{before}{a}{middle}{b}{after}", kind)
+}
+vow two_floats(c: edit Conv, middle: String, kind: U8) {
+    let b = c.take_float()
+    let a = c.take_float()
+    c.put(if kind == 'F' { "to_single({a}{middle}{b})" } else { "({a}{middle}{b})" }, kind)
+}
+/// The top item, in a form that is cheap to repeat.
+vow plain_top(c: edit Conv) -> Item {
+    var i = c.take_item()
+    if i.code.contains(" ") || i.code.contains("(") { i.code = c.temp(i.code) }
+    i
+}
+vow is_wide(i: Item) -> Bool { i.kind == 'J' || i.kind == 'D' }
+
+/// The `dup` family: copies the top one or two slots below `skip` more.
+vow repeat_op(c: edit Conv, op: Int) {
+    let first = c.plain_top()
+    var top = [first.clone()]
+    if op >= 92 && !is_wide(first) { top.push(c.plain_top()) }
+    var skip = if op == 90 || op == 93 { 1 } else if op == 91 || op == 94 { 2 } else { 0 }
+    var under: List<Item> = []
+    while skip > 0 {
+        let i = c.take_item()
+        skip -= if is_wide(i) { 2 } else { 1 }
+        under.push(i)
+    }
+    top.reverse()
+    under.reverse()
+    for t in top { c.stack.push(t.clone()) }
+    for u in under { c.stack.push(u.clone()) }
+    for t in top { c.stack.push(t.clone()) }
+}
+
+/// One plain instruction. Jumps and returns are handled by `convert_block`.
+vow simple_op(c: edit Conv, w: World, d: String, at: Int, op: Int) {
+    let near = big(d, at + 1, 1)
+    let two = big(d, at + 1, 2)
+    let letters = "IJFDA"
+    if op == 0 || op == 177 { return }
+    if op == 1 {
+        c.put("0", 'A')
+    } else if op <= 8 {
+        c.put(whole(op - 3), 'I')
+    } else if op <= 10 {
+        c.put("{op - 9}", 'J')
+    } else if op <= 13 {
+        c.put("{op - 11}.0", 'F')
+    } else if op <= 15 {
+        c.put("{op - 14}.0", 'D')
+    } else if op == 16 {
+        c.put(whole(big_signed(d, at + 1, 1)), 'I')
+    } else if op == 17 {
+        c.put(whole(big_signed(d, at + 1, 2)), 'I')
+    } else if op == 18 {
+        c.constant(w, near)
+    } else if op <= 20 {
+        c.constant(w, two)
+    } else if op <= 25 {
+        c.load(near, letters[op - 21])
+    } else if op <= 45 {
+        c.load((op - 26) % 4, letters[(op - 26) / 4])
+    } else if op <= 53 {
+        let i = c.take_int()
+        let o = c.take_int()
+        let float = op == 48 || op == 49
+        c.put_now("h.objs[{o}].{if float { "floats" } else { "ints" }}[{i}]", "IJFDAIII"[op - 46])
+    } else if op <= 58 {
+        c.store(near, letters[op - 54])
+    } else if op <= 78 {
+        c.store((op - 59) % 4, letters[(op - 59) / 4])
+    } else if op <= 86 {
+        let float = op == 81 || op == 82
+        let v = if float { c.take_float() } else { c.take_int() }
+        let i = c.take_int()
+        let o = c.take_int()
+        let value = if op == 84 { "i8({v})" } else if op == 85 { "({v} & 65535)" } else if op == 86 { "i16({v})" } else { v }
+        c.line("h.objs[{o}].{if float { "floats" } else { "ints" }}[{i}] = {value}")
+    } else if op == 87 {
+        c.take_item()
+    } else if op == 88 {
+        if !is_wide(c.take_item()) { c.take_item() }
+    } else if op <= 94 {
+        c.repeat_op(op)
+    } else if op == 95 {
+        let b = c.take_item()
+        let a = c.take_item()
+        c.stack.push(b)
+        c.stack.push(a)
+    } else if op <= 115 {
+        let kind = letters[(op - 96) % 4]
+        let what = (op - 96) / 4
+        if kind == 'F' || kind == 'D' {
+            if what == 4 {
+                let b = c.take_float()
+                let a = c.take_float()
+                c.put("remainder({a}, {b})", kind)
+            } else {
+                c.two_floats([" + ", " - ", " * ", " / "][what], kind)
+            }
+        } else if what >= 3 {
+            c.two_ints("{if kind == 'I' { "i32(" } else { "" }}{if what == 3 { "java_div(" } else { "java_rem(" }}", ", ", if kind == 'I' { "))" } else { ")" }, kind)
+        } else if kind == 'I' {
+            c.two_ints("i32(", [" + ", " - ", " * "][what], ")", 'I')
+        } else {
+            c.two_ints("(", [" +% ", " -% ", " *% "][what], ")", 'J')
+        }
+    } else if op <= 119 {
+        let kind = letters[op - 116]
+        if kind == 'F' || kind == 'D' {
+            let v = c.take_float()
+            c.put("(-{v})", kind)
+        } else {
+            let v = c.take_int()
+            c.put(if kind == 'I' { "i32(-{v})" } else { "(0 -% {v})" }, kind)
+        }
+    } else if op <= 125 {
+        let n = c.take_int()
+        let v = c.take_int()
+        let long = op % 2 == 1
+        let code = when (op - 120) / 2 {
+            0 => if long { "shift_left({v}, {n})" } else { "i32(shift_left({v}, {n} & 31))" }
+            1 => if long { "({v} >> ({n} & 63))" } else { "({v} >> ({n} & 31))" }
+            _ => if long { "shift_zeros({v}, {n})" } else { "i32(({v} & 4294967295) >> ({n} & 31))" }
+        }
+        c.put(code, if long { 'J' } else { 'I' })
+    } else if op <= 131 {
+        c.two_ints("(", [" & ", " | ", " ^ "][(op - 126) / 2], ")", if op % 2 == 1 { 'J' } else { 'I' })
+    } else if op == 132 {
+        c.add_to(near, big_signed(d, at + 2, 1))
+    } else if op <= 147 {
+        c.change_kind(op)
+    } else if op == 148 {
+        c.two_ints("java_cmp(", ", ", ")", 'I')
+    } else if op <= 152 {
+        let b = c.take_float()
+        let a = c.take_float()
+        c.put("float_cmp({a}, {b}, {if op % 2 == 1 { "-1" } else { "1" }})", 'I')
+    } else if op >= 178 && op <= 181 {
+        c.field_op(w, op, two)
+    } else if op >= 182 && op <= 185 {
+        c.call_op(w, op, two)
+    } else if op == 186 {
+        c.dynamic_op(w, two)
+    } else if op == 187 {
+        let name = w.classes[c.class].pointed(two)
+        when w.by_name.get(name) {
+            Some(k) => {
+                c.set_up(w, k)
+                c.put_now("h.new_object({k + FIRST}, {w.classes[k].ints}, {w.classes[k].floats})", 'A')
+            }
+            None => if name == "java/lang/StringBuilder" { c.put_now("h.new_object(BUILDER, 0, 0)", 'A') } else { c.put_missing("new {name}", 'A') }
+        }
+    } else if op == 188 || op == 189 {
+        let n = c.take_int()
+        c.put_now(if op == 188 && (near == 6 || near == 7) { "h.new_floats({n})" } else { "h.new_ints({n})" }, 'A')
+    } else if op == 190 {
+        let o = c.take_int()
+        c.put_now("h.array_len({o})", 'I')
+    } else if op == 192 {
+        // A cast that would fail in Java is not noticed here.
+    } else if op == 193 {
+        let o = c.take_int()
+        when w.by_name.get(w.classes[c.class].pointed(two)) {
+            Some(k) => {
+                var ids: List<Int> = []
+                for x in w.all_under(k) { ids.push(x + FIRST) }
+                c.put_now("(if {ids}.contains(h.class_of({o})) \{ 1 \} else \{ 0 \})", 'I')
+            }
+            None => c.put_missing("the type {w.classes[c.class].pointed(two)}", 'I')
+        }
+    } else if op == 194 || op == 195 {
+        c.take_item()
+        c.lacks("synchronized")
+    } else if op == 196 {
+        let n = big(d, at + 2, 2)
+        if near == 132 { c.add_to(n, big_signed(d, at + 4, 2)) } else if near >= 21 && near <= 25 { c.load(n, letters[near - 21]) } else if near >= 54 && near <= 58 { c.store(n, letters[near - 54]) } else { c.fails("an old kind of instruction") }
+    } else if op == 197 {
+        for i in 0..big(d, at + 3, 1) { c.take_int() }
+        c.put_missing("arrays of arrays made at once", 'A')
+    } else {
+        c.fails("instruction {op}")
+    }
+}
+vow add_to(c: edit Conv, n: Int, by: Int) {
+    let name = local_name(n, 'I')
+    c.variable(name, "0")
+    c.keep_old(name)
+    c.line("{name} = i32({name} {if by < 0 { "-" } else { "+" }} {if by < 0 { -by } else { by }})")
+}
+vow change_kind(c: edit Conv, op: Int) {
+    let from = "IIIJJJFFFDDDIII"[op - 133]
+    let to = "JFDIFDIJDIJFIII"[op - 133]
+    if from == 'F' || from == 'D' {
+        let v = c.take_float()
+        c.put(when to { 'I' => "to_int({v})", 'J' => "to_long({v})", 'F' => "to_single({v})", _ => v }, to)
+        return
+    }
+    let v = c.take_int()
+    let code = when op {
+        145 => "i8({v})"
+        146 => "({v} & 65535)"
+        147 => "i16({v})"
+        _ => when to { 'I' => "i32({v})", 'J' => v, 'F' => "to_single({v} as Float)", _ => "({v} as Float)" }
+    }
+    c.put(code, to)
+}
+vow all_under(w: World, k: Int) -> List<Int> {
+    var out = [k]
+    var i = 0
+    while i < out.len() {
+        let next = w.under[out[i]].clone()
+        for x in next { if !out.contains(x) { out.push(x) } }
+        i += 1
+    }
+    out
+}
+
+/// Converts from `at` to the end of its block. `starts` marks where blocks begin.
+vow convert_block(c: edit Conv, w: World, m: JMethod, starts: List<Bool>, blocks: edit List<Block>, index: Int) {
+    let d = w.classes[c.class].data.clone()
+    var p = blocks[index].at
+    let shape = blocks[index].stack.clone()
+    c.out = ""
+    c.stack.clear()
+    for i in 0..shape.len() {
+        let float = shape[i] == 'F' || shape[i] == 'D'
+        c.put_now(if float { "s{i}f" } else { "s{i}i" }, shape[i])
+    }
+    while c.failed == "" {
+        if p >= m.size {
+            c.fails("the code runs past its end")
+            return
+        }
+        let at = m.code + p
+        let op = big(d, at, 1)
+        let size = step_size(d, m.code, p)
+        if (op >= 153 && op <= 166) || op == 198 || op == 199 {
+            let sign = [" == ", " != ", " < ", " >= ", " > ", " <= "]
+            var test = ""
+            if op >= 159 && op <= 166 {
+                let b = c.take_int()
+                let a = c.take_int()
+                test = "{a}{sign[(op - 159) % 6]}{b}"
+            } else {
+                let a = c.take_int()
+                test = "{a}{if op >= 198 { sign[op - 198].clone() } else { sign[op - 153].clone() }}0"
+            }
+            let next = p + size
+            let to = p + big_signed(d, at + 1, 2)
+            // The stack goes first; the test has no side effects.
+            let s = c.leave()
+            c.line("at = if {test} \{ {to} \} else \{ {next} \}")
+            go_to(edit blocks, next, s, edit c)
+            go_to(edit blocks, to, s, edit c)
+            return
+        }
+        if op == 167 || op == 200 {
+            let to = p + if op == 167 { big_signed(d, at + 1, 2) } else { big_signed(d, at + 1, 4) }
+            let s = c.leave()
+            c.line("at = {to}")
+            go_to(edit blocks, to, s, edit c)
+            return
+        }
+        if op == 170 || op == 171 {
+            let v = c.take_int()
+            let s = c.leave()
+            let base = m.code + p + 4 - p % 4
+            let other = p + big_signed(d, base, 4)
+            var arms = ""
+            let n = if op == 170 { big_signed(d, base + 8, 4) - big_signed(d, base + 4, 4) + 1 } else { big_signed(d, base + 4, 4) }
+            for i in 0..n {
+                let value = if op == 170 { big_signed(d, base + 4, 4) + i } else { big_signed(d, base + 8 + i * 8, 4) }
+                let to = p + if op == 170 { big_signed(d, base + 12 + i * 4, 4) } else { big_signed(d, base + 12 + i * 8, 4) }
+                arms += "{value} => {to}, "
+                go_to(edit blocks, to, s, edit c)
+            }
+            go_to(edit blocks, other, s, edit c)
+            c.line(if n == 0 { "at = {other}" } else { "at = when {v} \{ {arms}_ => {other} \}" })
+            return
+        }
+        if op >= 172 && op <= 176 {
+            let v = if op == 174 || op == 175 { c.take_float() } else { c.take_int() }
+            c.line("return {v}")
+            return
+        }
+        if op == 177 {
+            c.line("return")
+            return
+        }
+        if op == 191 {
+            c.take_int()
+            c.lacks("exceptions")
+            c.line("panic({quote_vow("exception in {w.classes[c.class].name}.{m.name}")})")
+            return
+        }
+        c.simple_op(w, d, at, op)
+        p += size
+        if p < starts.len() && starts[p] {
+            let s = c.leave()
+            c.line("at = {p}")
+            go_to(edit blocks, p, s, edit c)
+            return
+        }
+    }
+}
+vow indent(s: String, by: String) -> String {
+    var out = ""
+    for l in s.split("\n") { if l != "" { out += "{by}{l}\n" } }
+    out
+}
+
+/// Marks where blocks begin: at every place something jumps to.
+vow block_starts(d: String, m: JMethod) -> Option<List<Bool>> {
+    var out = filled(m.size + 1, false)
+    var p = 0
+    while p < m.size {
+        let at = m.code + p
+        let op = big(d, at, 1)
+        let size = step_size(d, m.code, p)
+        if size < 1 || op > 201 { return None }
+        var to: List<Int> = []
+        if (op >= 153 && op <= 167) || op == 198 || op == 199 { to.push(p + big_signed(d, at + 1, 2)) }
+        if op == 200 { to.push(p + big_signed(d, at + 1, 4)) }
+        if op == 170 || op == 171 {
+            let base = m.code + p + 4 - p % 4
+            to.push(p + big_signed(d, base, 4))
+            let end = m.code + p + size
+            var q = base + 12
+            while q < end {
+                to.push(p + big_signed(d, q, 4))
+                q += if op == 170 { 4 } else { 8 }
+            }
+        }
+        for t in to {
+            if t < 0 || t >= m.size { return None }
+            out[t] = true
+        }
+        p += size
+    }
+    Some(out)
+}
+
+vow signature(m: JMethod) -> String {
+    let shape = kinds(m.desc).split(" ")
+    var out = "vow {m.vow_name}(h: edit Heap"
+    var all = shape.nth_kind(0)
+    if m.flags & 8 == 0 { all = "A{all}" }
+    for i in 0..all.len() { out += ", p{i}: {vow_type(all[i])}" }
+    let r = shape.nth_kind(1)
+    "{out}){if r == "V" || r == "" { "" } else { " -> {vow_type(r[0])}" }} uses Console"
+}
+vow nth_kind(xs: List<String>, i: Int) -> String { if i < xs.len() { xs[i].clone() } else { "" } }
+
+record Result_ { code: String, missing: List<String>, failed: String, calls: Map<String, Int> }
+
+vow convert_method(w: World, class: Int, m: JMethod) -> Result_ {
+    let head = signature(m)
+    var c = Conv { class: class, out: "", stack: [], temps: 0, vars: [], missing: [], calls: new_map(), failed: "" }
+    var n = 0
+    let shape = kinds(m.desc).split(" ")
+    var all = shape.nth_kind(0)
+    if m.flags & 8 == 0 { all = "A{all}" }
+    for i in 0..all.len() {
+        c.variable(local_name(n, all[i]), "p{i}")
+        n += if all[i] == 'J' || all[i] == 'D' { 2 } else { 1 }
+    }
+    var blocks = [Block { at: 0, stack: "", code: "" }]
+    if m.handlers > 0 { c.lacks("try and catch") }
+    if m.flags & 32 != 0 { c.lacks("synchronized") }
+    when block_starts(w.classes[class].data, m) {
+        Some(starts) => {
+            var i = 0
+            while i < blocks.len() && c.failed == "" {
+                c.convert_block(w, m, starts, edit blocks, i)
+                blocks[i].code = replace(edit c.out, "")
+                i += 1
+            }
+        }
+        None => c.fails("the code is not readable")
+    }
+    if c.failed != "" {
+        return Result_ { code: "{head} \{\n    panic({quote_vow("{w.classes[class].name}.{m.name} is not converted: {c.failed}")})\n\}\n", missing: [], failed: c.failed.clone(), calls: new_map() }
+    }
+    var out = "{head} \{\n"
+    for v in c.vars { out += "    {v}\n" }
+    if blocks.len() == 1 && !blocks[0].code.contains("at = ") {
+        out += indent(blocks[0].code, "    ")
+    } else {
+        blocks.sort_by(|a, b| a.at < b.at)
+        out += "    var at = 0\n    while true \{\n        when at \{\n"
+        for b in blocks { out += "            {b.at} => \{\n{indent(b.code, "                ")}            \}\n" }
+        out += "            _ => panic(\"lost\")\n        \}\n    \}\n"
+    }
+    Result_ { code: "{out}\}\n", missing: c.missing.clone(), failed: "", calls: c.calls.clone() }
+}
+
+/// Picks the right version of a method for an object's class.
+vow dispatcher(w: World, owner: String, name: String, desc: String) -> String {
+    let k = when w.by_name.get(owner) { Some(k) => k, None => return "" }
+    let f = when w.find_method(owner, name, desc) { Some(f) => f, None => return "" }
+    var m = w.classes[f.class].methods[f.method].clone()
+    m.vow_name = "{w.classes[k].vow_name}__to_{m.vow_name}"
+    var args = ""
+    let shape = kinds(desc).split(" ")
+    for i in 0..shape.nth_kind(0).len() + 1 { args += ", p{i}" }
+    var out = "{signature(m)} \{\n    let class = h.class_of(real(p0))\n    when class \{\n"
+    for x in w.all_under(k) {
+        if w.classes[x].flags & 0x600 != 0 { continue }
+        when w.find_method(w.classes[x].name, name, desc) {
+            Some(t) => if w.classes[t.class].methods[t.method].code >= 0 { out += "        {x + FIRST} => {w.classes[t.class].methods[t.method].vow_name}(edit h{args})\n" }
+            None => {}
+        }
+    }
+    "{out}        _ => panic({quote_vow("no {name} for this object")})\n    \}\n\}\n"
+}
+
+// ---- a whole jar ----
+
+record Tally { classes: Int, whole: Int, partly: Int, not: Int, wants: List<String>, main_class: String }
+
+vow summary(t: Tally) -> String {
+    let all = t.whole + t.partly + t.not
+    if all == 0 { return "there is no code in it." }
+    "{t.whole} of {all} methods are complete in Vow. {t.partly} more are translated but use Minecraft or Java parts that have no Vow version{if t.not > 0 { ", and {t.not} could not be translated" } else { "" }}."
+}
+
+/// Reads the classes in a jar. One that only holds other jars, as Fabric API
+/// does, gives the classes in those.
+vow collect(jar: String, found: edit List<JClass>, names: edit Map<String, Int>, depth: Int) -> Result<Int, String> {
+    let before = found.len()
+    let entries = zip_entries(jar)?
+    for e in entries {
+        if !e.name.ends_with(".class") || e.name.starts_with("META-INF/") { continue }
+        when read_class(zip_read(jar, e)?) {
+            Some(c) => if !names.contains(c.name) {
+                names.insert(c.name.clone(), 1)
+                found.push(c)
+            }
+            None => {}
+        }
+    }
+    if found.len() == before && depth < 3 {
+        for e in entries { if e.name.ends_with(".jar") { zip_read(jar, e)?.collect(edit found, edit names, depth + 1)? } }
+    }
+    Ok(found.len() - before)
+}
+
+/// Converts the classes in a jar and writes them to the folder `to`.
+vow convert_jar(jar: String, to: String) -> Result<Tally, String> uses File, Env {
+    var found: List<JClass> = []
+    var names: Map<String, Int> = new_map()
+    jar.collect(edit found, edit names, 0)?
+    if found.len() == 0 { return Err("There is no Java code in it.") }
+    let w = make_world(found)
+    var t = Tally { classes: w.classes.len(), whole: 0, partly: 0, not: 0, wants: [], main_class: "" }
+    var wants: Map<String, Int> = new_map()
+    var calls: Map<String, Int> = new_map()
+    var files: Map<String, String> = new_map()
+    var start = "vow new_java() -> Heap \{\n    var h = java_heap({w.ints}, {w.floats}, {w.classes.len()})\n"
+    for i, class in w.classes {
+        // Classes inside another one share its file.
+        let outer = when class.name.find("$", 0) { Some(at) => class.name.slice(0, at), None => class.name.clone() }
+        let file = when w.by_name.get(outer) { Some(o) => w.classes[o].vow_name.clone(), None => class.vow_name.clone() }
+        var out = "\n// ---- {class.name.replace_all("\n", " ")} ----\n"
+        for f in class.fields {
+            if f.flags & 8 == 0 || f.value == 0 { continue }
+            let v = class.entry(f.value)
+            let place = w.places.get("{class.name}.{f.name} {f.desc}").unwrap_or("")
+            let bits = if v.tag == 4 { widen(v.a) } else { v.a }
+            if v.tag == 8 { start += "    let k{start.len()} = h.literal({quote_vow(class.pool_text(v.a))})\n    h.{place} = k{start.len()}\n" } else { start += "    h.{place} = {if is_float(f.desc) { fraction(bits_float(bits), bits) } else { whole(v.a) }}\n" }
+        }
+        if w.needs_setup(i) {
+            out += "\nvow {class.vow_name}_ready(h: edit Heap) uses Console \{\n    if h.ready[{i}] \{ return \}\n    h.ready[{i}] = true\n"
+            when w.by_name.get(class.parent) { Some(p) => if w.needs_setup(p) { out += "    {w.classes[p].vow_name}_ready(edit h)\n" }, None => {} }
+            for m in class.methods { if m.name == "<clinit>" { out += "    {m.vow_name}(edit h)\n" } }
+            out += "\}\n"
+        }
+        for m in class.methods {
+            if m.flags & 1024 != 0 { continue }
+            if m.name == "main" && m.desc == "([Ljava/lang/String;)V" && t.main_class == "" { t.main_class = class.name.clone() }
+            if m.code < 0 {
+                out += "\n// Java code has this one in a system library.\n{signature(m)} \{\n    panic({quote_vow("{class.name}.{m.name} is not converted")})\n\}\n"
+                t.not += 1
+                continue
+            }
+            let r = convert_method(w, i, m)
+            if r.failed != "" { t.not += 1 } else if r.missing.len() > 0 { t.partly += 1 } else { t.whole += 1 }
+            for x in r.missing { when wants.index_of(x) { Some(k) => wants.values[k] += 1, None => wants.insert(x.clone(), 1) } }
+            for x in r.calls.keys { calls.insert(x.clone(), 1) }
+            out += "\n{r.code}"
+        }
+        when files.index_of(file) { Some(k) => files.values[k] += out, None => files.insert(file, out) }
+    }
+    var picks = "// Which version of a method an object's class has.\n"
+    for x in calls.keys {
+        let p = x.split(" ")
+        picks += "\n{dispatcher(w, p[0], p[1], p[2])}"
+    }
+    var mod_file = "// Converted from Java. `java.vow` holds what Java itself brings.\nimport \"java.vow\"\nimport \"fields.vow\"\nimport \"picks.vow\"\n"
+    for i in 0..files.len() {
+        mod_file += "import \"{files.keys[i]}.vow\"\n"
+        save_file("{to}/{files.keys[i]}.vow", "{files.values[i].slice(1, files.values[i].len())}")?
+    }
+    mod_file += "\n{start}    h\n\}\n"
+    if t.main_class != "" {
+        let k = w.by_name.get(t.main_class).unwrap_or(0)
+        let ready = if w.needs_setup(k) { "    {w.classes[k].vow_name}_ready(edit h)\n" } else { "" }
+        mod_file += "\nvow main() uses Console \{\n    var h = new_java()\n    let args = h.new_ints(0)\n{ready}    {w.classes[k].methods[w.methods.get("{t.main_class}.main([Ljava/lang/String;)V").unwrap_or(0)].vow_name}(edit h, args)\n\}\n"
+    } else {
+        mod_file += "\nvow main() uses Console \{\n    let h = new_java()\n    print(\"This was a mod: it has no program to run. {t.classes} classes, \{h.ready.len()\} set up.\")\n\}\n"
+    }
+    save_file("{to}/mod.vow", mod_file)?
+    save_file("{to}/java.vow", JAVA)?
+    save_file("{to}/fields.vow", "// Where each field is.\n{w.consts}")?
+    save_file("{to}/picks.vow", picks)?
+    // What is missing, the most used first.
+    var order: List<Int> = []
+    for i in 0..wants.len() { order.push(i) }
+    order.sort_by(|a, b| wants.values[a] > wants.values[b] || (wants.values[a] == wants.values[b] && a < b))
+    var report = "# Converted to Vow\n\n{t.summary()}\n\nStart reading at `mod.vow`. This does not replace the jar: Minecraft and Fabric\nrun Java, and cannot load it.\n\n## What the unfinished methods still need\n\n| Missing | Methods |\n|---|---|\n"
+    for i in order {
+        if t.wants.len() < 200 {
+            t.wants.push(wants.keys[i].clone())
+            report += "| `{wants.keys[i].replace_all("|", " ")}` | {wants.values[i]} |\n"
+        }
+    }
+    save_file("{to}/README.md", report)?
+    Ok(t)
+}

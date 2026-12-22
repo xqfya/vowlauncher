@@ -1,0 +1,31 @@
+// Everything but the window.
+import "../lib/system.vow"
+import "../lib/json.vow"
+import "../lib/sha1.vow"
+import "../lib/zip.vow"
+import "state.vow"
+import "account.vow"
+import "install.vow"
+import "mods.vow"
+
+/// Your launcher's own registration with Microsoft. Empty until you put yours
+/// here; README.md says how to get one. Nobody can sign in without it.
+const CLIENT_ID: String = ""
+
+vow live_services() -> Services {
+    Services {
+        microsoft: "https://login.microsoftonline.com/consumers/oauth2/v2.0",
+        xbox: "https://user.auth.xboxlive.com/user/authenticate",
+        xsts: "https://xsts.auth.xboxlive.com/xsts/authorize",
+        minecraft: "https://api.minecraftservices.com",
+    }
+}
+vow live_hosts() -> Hosts {
+    Hosts {
+        versions: "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+        java: "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json",
+        assets: "https://resources.download.minecraft.net",
+        fabric: "https://meta.fabricmc.net",
+        modrinth: "https://api.modrinth.com",
+    }
+}

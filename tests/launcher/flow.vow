@@ -1,0 +1,123 @@
+import "../../launcher/core.vow"
+import "local.vow"
+
+vow try_sign_in(m: String) uses Console, Network, Thread, Clock, Env {
+    request("GET", local("/set?{m}"), "", "")
+    let notes: Channel<Note> = channel(100)
+    let stop: Channel<Int> = channel(1)
+    if m == "cancel" { stop.send(1) }
+    let r = sign_in(notes, stop, "11111111-2222-3333-4444-555555555555", local_services())
+    let shown = when notes.try_receive() { Some(n) => when n { ShowCode(c) => c.link(), _ => "?" }, None => "no code" }
+    print("{m}: {shown}: {when r { Ok(a) => "{a.name} owns={a.owns} {a.skin}", Err(e) => e.clone() }}")
+}
+vow start(root: String, a: Account, it: Instance, deep: Bool, halt: Bool) uses Console, Network, File, Env, Clock, Thread, Process {
+    let notes: Channel<Note> = channel(10000)
+    let stop: Channel<Int> = channel(1)
+    if halt { stop.send(1) }
+    let r = install_and_start(notes, stop, root, local_hosts(), local_services(), "id", a, it, 3, deep)
+    var steps: List<String> = []
+    var most = 0
+    while true {
+        when notes.try_receive() {
+            Some(n) => when n { Step(s) => steps.push(s.clone()), Progress(d, t) => most = t, Trouble(e) => print("trouble {e}"), _ => {} }
+            None => break
+        }
+    }
+    when r {
+        Ok(h) => {
+            while exit_code(h) == -1 { sleep(20) }
+            print("{steps} {most > 0} exit {exit_code(h)}")
+        }
+        Err(e) => print("{steps} failed: {e}")
+    }
+}
+vow main() uses Console, Network, File, Env, Clock, Thread, Process {
+    print("-- versions")
+    for t in [["1.20.4", ">=1.20 <1.21"], ["1.21", ">=1.20 <1.21"], ["1.20.4", "~1.20.1"], ["1.21", "~1.20.1"], ["2.3", "^2.0"], ["3.0", "^2.0"], ["1.20.6", "1.20.x"], ["1.21", "1.20.x"], ["1.0.0-beta.2", ">=1.0.0"], ["1.0.0-beta.2", ">=1.0.0-"], ["1.0.0-beta.10", ">1.0.0-beta.2"], ["1.0+build", "1.0.0"], ["abc", "*"], ["abc", "1.0"], ["26.4.1", ">=26.4"], ["1.5", "=1.5"]] {
+        print("{t[0]} {t[1]} {fits(t[0], t[1])}")
+    }
+    print("{url_encode("a b&c=é/~")} {safe_path("a/b.jar")} {safe_path("../x")} {safe_path("a/../../x")} {safe_path("c:/x")} {safe_path("a\\b")}")
+
+    print("-- sign-in")
+    for m in ["ok", "cancel", "declined", "badclient", "noxbox", "child", "unapproved", "notowner", "noprofile", "servererror"] { try_sign_in(m) }
+
+    let root = "{env("VOW_TEST_ROOT").unwrap_or(".")}/flow"
+    request("GET", local("/set?ok"), "", "")
+    let a = when sign_in(channel(100), channel(1), "id", local_services()) { Ok(a) => a, Err(e) => panic(e) }
+    print("{save_account(root, a)}")
+    let raw = read_file("{root}/account.dat").text_or_empty()
+    print("secrets in the file: {raw.contains("refresh-1") || raw.contains("mc-token")}")
+    print("same after loading: {load_account(root) == Some(a.clone())}")
+
+    print("-- renewing")
+    var old = a.clone()
+    print("fresh kept: {when renew(a, "id", local_services()) { Ok(b) => b == a, Err(e) => false }}")
+    old.expires = now_unix() + 60
+    print("six hours early: {when renew_within(a, "id", local_services(), 21600) { Ok(b) => b == a, Err(e) => false }} {when renew_within(a, "id", local_services(), 90000) { Ok(b) => b.refresh != a.refresh, Err(e) => false }}")
+    print("odd pages: {Code { code: "AB&C", page: "https://www.microsoft.com/link" }.link()} {Code { code: "ABC", page: "https://example.com" }.link()}")
+    print("old renewed: {when renew(old, "id", local_services()) { Ok(b) => b.expires > now_unix() + 3600 && b.refresh != a.refresh, Err(e) => false }}")
+    request("GET", local("/set?ended"), "", "")
+    print("{when renew(old, "id", local_services()) { Ok(b) => "renewed", Err(e) => e.clone() }}")
+    request("GET", local("/set?notowner"), "", "")
+    print("{when renew(old, "id", local_services()) { Ok(b) => "renewed", Err(e) => e.clone() }}")
+    let nowhere = Services { microsoft: "http://127.0.0.1:1", xbox: "", xsts: "", minecraft: "" }
+    print("offline: {when renew(old, "id", nowhere) { Ok(b) => b.name.clone(), Err(e) => e.clone() }}")
+    old.owns = false
+    print("offline, never owned: {when renew(old, "id", nowhere) { Ok(b) => b.name.clone(), Err(e) => e.clone() }}")
+    request("GET", local("/set?ok"), "", "")
+
+    print("-- install")
+    let it = when make_instance(root, local_hosts(), "26.4.1", true, ["Fabric 26.4.1"]) { Ok(i) => i, Err(e) => panic(e) }
+    print("{it}")
+    start(root, old, it, false, true)
+    start(root, old, it, false, false)
+    start(root, a, it, false, false)
+    start(root, a, it, false, false)
+    let folder = "{root}/instances/{it.folder}"
+    print(read_file("{folder}/launch.log").text_or_empty().replace_all(root, "ROOT"))
+    print("natives {list_dir("{root}/natives/26.4.1")}")
+    // Damage that keeps the size is found by the deep check.
+    let jar = "{root}/versions/26.4.1.jar"
+    let good = read_file(jar).text_or_empty()
+    print("{write_file(jar, "{good.slice(0, good.len() - 1)}?")}")
+    start(root, a, it, true, false)
+    print("repaired: {read_file(jar).text_or_empty() == good}")
+    remove_file(jar)
+    request("GET", local("/set?corrupt"), "", "")
+    start(root, a, it, false, false)
+    print("kept a damaged download: {file_exists(jar)}")
+    request("GET", local("/set?ok"), "", "")
+    let evil = Instance { name: "x", folder: "x", game: "evil", loader: "" }
+    start(root, a, evil, false, false)
+
+    print("-- mods")
+    print("{when search_mods(local_hosts(), "so d", "26.4.1") { Ok(h) => "{h}", Err(e) => e.clone() }}")
+    print("{add_mod(local_hosts(), folder, "AAA", "26.4.1")}")
+    print("{add_mod(local_hosts(), folder, "EVIL", "26.4.1")}")
+    print("{add_mod(local_hosts(), folder, "NONE", "26.4.1")}")
+    print("{list_dir("{folder}/mods")}")
+    for m in read_mods(folder) { print("{m}") }
+    print("{problems(read_mods(folder), it.game, it.loader)}")
+    move_file("{folder}/mods/lib-1.jar", "{folder}/mods/lib-1.jar.disabled")
+    print("{write_file("{folder}/mods/broken.jar", good)}")
+    print("{write_file("{folder}/mods/text.jar", "PK nonsense")}")
+    for p in problems(read_mods(folder), it.game, it.loader) { print(p) }
+    start(root, a, it, false, false)
+
+    print("-- settings")
+    let s = Settings { memory: 6, selected: 0, instances: [it.clone(), Instance { name: "bad", folder: "../../up", game: "1", loader: "" }] }
+    print("{save_settings(root, s)} {load_settings(root)}")
+
+    print("-- mods from the Minecraft folder")
+    let own = "{root}/../minecraft"
+    let mine = read_mods(own)
+    for m in mine { print("{m.file} {m.icon} for 26.4.1 {for_game(m, "26.4.1")}, for 1.21.11 {for_game(m, "1.21.11")}") }
+    let games = [Game { id: "26.4.1", url: "", sha1: "" }, Game { id: "1.21.11", url: "", sha1: "" }, Game { id: "1.21.10", url: "", sha1: "" }]
+    let best = best_game(mine, games)
+    print("best {best}, with none '{best_game([], games)}'")
+    let fits = mine.filter(|m| for_game(m, best))
+    let to = "{root}/instances/copied"
+    print("{copy_mods(own, to, fits)} then {copy_mods(own, to, fits)}")
+    print("{list_dir("{to}/mods")} and still {list_dir("{own}/mods")}")
+    print("{copy_mods("{root}/nowhere", to, [Mod { file: "gone.jar", id: "gone", name: "", version: "", enabled: true, needs: [], breaks: [], gives: [], note: "", icon: "" }])}")
+}

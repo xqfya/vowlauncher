@@ -1,0 +1,5 @@
+import "../../launcher/app.vow"
+import "local.vow"
+vow main() uses Window, Thread, File, Env, Process, Network, Clock {
+    run_launcher(env("VOW_TEST_ROOT").unwrap_or("."), "{env("VOW_TEST_ROOT").unwrap_or(".")}/minecraft", local_hosts(), local_services())
+}

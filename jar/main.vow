@@ -1,0 +1,26 @@
+// Turns a jar into Vow source: vow run jar/main.vow mod.jar folder
+import "../lib/system.vow"
+import "../lib/zip.vow"
+import "convert.vow"
+
+vow main() uses Console, File, Env {
+    let a = args()
+    if a.len() != 2 {
+        print("usage: jar2vow <file.jar> <folder>")
+        exit(2)
+    }
+    when read_file(a[0]) {
+        Ok(jar) => when convert_jar(jar, a[1]) {
+            Ok(t) => print(t.summary())
+            Err(e) => {
+                eprint(e)
+                exit(1)
+            }
+        }
+        Err(e) => {
+            eprint(e)
+            exit(1)
+        }
+    }
+}
+vow ends_with(s: String, end: String) -> Bool { s.len() >= end.len() && s.has_at(s.len() - end.len(), end) }

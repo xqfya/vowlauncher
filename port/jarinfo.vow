@@ -1,0 +1,392 @@
+// What a mod says about itself: neoforge.mods.toml, mods.toml, fabric.mod.json
+// or mcmod.info, and a count of what is in its jar.
+// Port of Horizon's horizon-port-pack/src/jar.rs.
+import "value.vow"
+
+record JarInfo { id: String, name: String, version: String, license: String, depends: List<String> }
+record Census { loot_tables: Int, structures: Int, textures: Int }
+
+const NOT_MODS: List<String> = ["minecraft", "neoforge", "forge", "fabricloader", "java"]
+
+vow no_info() -> JarInfo { JarInfo { id: "", name: "", version: "", license: "", depends: [] } }
+
+// ---- TOML, read into JSON values ----
+
+record Toml { text: String, at: Int }
+
+vow toml_peek(t: Toml) -> U8 { if t.at < t.text.len() { t.text[t.at] } else { 0 } }
+/// Skips spaces; with `lines`, line breaks and comments too.
+vow toml_space(t: edit Toml, lines: Bool) {
+    while t.at < t.text.len() {
+        let c = t.text[t.at]
+        if c == ' ' || c == '\t' || c == '\r' || (lines && c == '\n') {
+            t.at += 1
+        } else if lines && c == '#' {
+            while t.at < t.text.len() && t.text[t.at] != '\n' { t.at += 1 }
+        } else {
+            return
+        }
+    }
+}
+vow toml_text(t: edit Toml) -> Result<String, String> {
+    let quote = t.toml_peek()
+    let q = if quote == '"' { "\"" } else { "'" }
+    let long = "{q}{q}{q}"
+    var out = ""
+    if t.text.has_at(t.at, long) {
+        t.at += 3
+        if t.text.has_at(t.at, "\r\n") { t.at += 2 } else if t.toml_peek() == '\n' { t.at += 1 }
+        while t.at < t.text.len() {
+            if t.text.has_at(t.at, long) {
+                t.at += 3
+                // Up to two more quotes belong to the text.
+                while t.toml_peek() == quote {
+                    out.push(quote)
+                    t.at += 1
+                }
+                return Ok(out)
+            }
+            if quote == '"' && t.toml_peek() == '\\' { toml_escape(edit t, edit out)? } else {
+                out.push(t.text[t.at])
+                t.at += 1
+            }
+        }
+        return Err("text without an end")
+    }
+    t.at += 1
+    while t.at < t.text.len() && t.text[t.at] != '\n' {
+        let c = t.text[t.at]
+        if c == quote {
+            t.at += 1
+            return Ok(out)
+        }
+        if quote == '"' && c == '\\' { toml_escape(edit t, edit out)? } else {
+            out.push(c)
+            t.at += 1
+        }
+    }
+    Err("text without an end")
+}
+vow toml_escape(t: edit Toml, out: edit String) -> Result<Unit, String> {
+    t.at += 1
+    let c = t.toml_peek()
+    t.at += 1
+    when c {
+        'n' => out.push('\n')
+        't' => out.push('\t')
+        'r' => out.push('\r')
+        'b' => out.push(8)
+        'f' => out.push(12)
+        '"' => out.push('"')
+        '\\' => out.push('\\')
+        _ => {
+            if c == 'u' || c == 'U' {
+                var code = 0
+                for i in 0..(if c == 'u' { 4 } else { 8 }) {
+                    let h = t.toml_peek()
+                    let d = if is_digit(h) { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else if h >= 'A' && h <= 'F' { h - 'A' + 10 } else { return Err("bad escape") }
+                    code = code * 16 + (d as Int)
+                    t.at += 1
+                }
+                if code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { return Err("bad escape") }
+                out.push_char(code)
+            } else if is_space(c) {
+                // A line that goes on: skips to the next text.
+                t.at -= 1
+                while t.at < t.text.len() && is_space(t.text[t.at]) { t.at += 1 }
+            } else {
+                return Err("bad escape")
+            }
+        }
+    }
+    Ok(unit())
+}
+/// `a.b."c d"`
+vow toml_key(t: edit Toml) -> Result<List<String>, String> {
+    var out: List<String> = []
+    while true {
+        t.toml_space(false)
+        let c = t.toml_peek()
+        if c == '"' || c == '\'' {
+            out.push(t.toml_text()?)
+        } else {
+            let start = t.at
+            while is_alpha(t.toml_peek()) || is_digit(t.toml_peek()) || t.toml_peek() == '-' { t.at += 1 }
+            if t.at == start { return Err("expected a name at byte {start}") }
+            out.push(t.text.slice(start, t.at))
+        }
+        t.toml_space(false)
+        if t.toml_peek() != '.' { break }
+        t.at += 1
+    }
+    Ok(out)
+}
+vow toml_value(t: edit Toml) -> Result<Json, String> {
+    t.toml_space(false)
+    let c = t.toml_peek()
+    if c == '"' || c == '\'' { return Ok(JString(t.toml_text()?)) }
+    if c == '[' {
+        t.at += 1
+        var xs: List<Json> = []
+        while true {
+            t.toml_space(true)
+            if t.toml_peek() == ']' { break }
+            xs.push(t.toml_value()?)
+            t.toml_space(true)
+            if t.toml_peek() == ',' { t.at += 1 } else if t.toml_peek() != ']' { return Err("expected `,` or `]` at byte {t.at}") }
+        }
+        t.at += 1
+        return Ok(JList(xs))
+    }
+    if c == '\{' {
+        t.at += 1
+        var table = JObject([])
+        while true {
+            t.toml_space(true)
+            if t.toml_peek() == '\}' { break }
+            let key = t.toml_key()?
+            if t.toml_peek() != '=' { return Err("expected `=` at byte {t.at}") }
+            t.at += 1
+            let v = t.toml_value()?
+            toml_put(edit table, key, 0, v)?
+            t.toml_space(true)
+            if t.toml_peek() == ',' { t.at += 1 } else if t.toml_peek() != '\}' { return Err("expected `,` at byte {t.at}") }
+        }
+        t.at += 1
+        return Ok(table)
+    }
+    let start = t.at
+    while t.at < t.text.len() && !is_space(t.text[t.at]) && t.text[t.at] != ',' && t.text[t.at] != ']' && t.text[t.at] != '\}' && t.text[t.at] != '#' { t.at += 1 }
+    let w = t.text.slice(start, t.at)
+    if w == "true" { return Ok(JBool(true)) }
+    if w == "false" { return Ok(JBool(false)) }
+    if w == "" || !(is_digit(w[0]) || w[0] == '-' || w[0] == '+' || w == "inf" || w == "nan") { return Err("expected a value at byte {start}") }
+    // Numbers and dates: the converter reads none, only their place matters.
+    Ok(JNumber(w))
+}
+vow toml_put(table: edit Json, key: List<String>, from: Int, value: take Json) -> Result<Unit, String> {
+    let k = key[from].clone()
+    when edit table {
+        JList(xs) => {
+            if xs.len() == 0 { return Err("{k} is not a table") }
+            let last = xs.len() - 1
+            return toml_put(edit xs[last], key, from, value)
+        }
+        JObject(ms) => {
+            for m in edit ms {
+                if m.name == k {
+                    if from + 1 == key.len() { return Err("{k} is there twice") }
+                    return toml_put(edit m.value, key, from + 1, value)
+                }
+            }
+            if from + 1 == key.len() {
+                ms.push(Member { name: k, value: value })
+            } else {
+                var inner = JObject([])
+                toml_put(edit inner, key, from + 1, value)?
+                ms.push(Member { name: k, value: inner })
+            }
+            Ok(unit())
+        }
+        _ => Err("{k} is not a table")
+    }
+}
+/// Makes the table a `[name]` or `[[name]]` line opens.
+vow toml_open(doc: edit Json, key: List<String>, from: Int, many: Bool) -> Result<Unit, String> {
+    let k = key[from].clone()
+    let end = from + 1 == key.len()
+    when edit doc {
+        JList(xs) => {
+            if xs.len() == 0 { return Err("{k} is not a table") }
+            let last = xs.len() - 1
+            return toml_open(edit xs[last], key, from, many)
+        }
+        JObject(ms) => {
+            for m in edit ms {
+                if m.name == k {
+                    if !end { return toml_open(edit m.value, key, from + 1, many) }
+                    when edit m.value {
+                        JList(xs) => {
+                            if !many { return Err("{k} is there twice") }
+                            xs.push(JObject([]))
+                        }
+                        JObject(_) => { if many { return Err("{k} is not a list") } }
+                        _ => { return Err("{k} is there twice") }
+                    }
+                    return Ok(unit())
+                }
+            }
+            var inner = if end && many { JList([JObject([])]) } else { JObject([]) }
+            if !end { toml_open(edit inner, key, from + 1, many)? }
+            ms.push(Member { name: k, value: inner })
+            Ok(unit())
+        }
+        _ => Err("{k} is not a table")
+    }
+}
+vow parse_toml(text: String) -> Result<Json, String> {
+    var t = Toml { text: text.without_mark(), at: 0 }
+    var doc = JObject([])
+    var here: List<String> = []
+    while true {
+        t.toml_space(true)
+        if t.at >= t.text.len() { break }
+        if t.toml_peek() == '[' {
+            let many = t.text.has_at(t.at, "[[")
+            t.at += if many { 2 } else { 1 }
+            here = t.toml_key()?
+            let close = if many { "]]" } else { "]" }
+            if !t.text.has_at(t.at, close) { return Err("expected `{close}` at byte {t.at}") }
+            t.at += close.len()
+            toml_open(edit doc, here, 0, many)?
+        } else {
+            var key = here.clone()
+            for k in t.toml_key()? { key.push(k.clone()) }
+            if t.toml_peek() != '=' { return Err("expected `=` at byte {t.at}") }
+            t.at += 1
+            let v = t.toml_value()?
+            toml_put(edit doc, key, 0, v)?
+        }
+        t.toml_space(false)
+        if t.at < t.text.len() && t.toml_peek() != '\n' && t.toml_peek() != '#' { return Err("unexpected text at byte {t.at}") }
+    }
+    Ok(doc)
+}
+
+// ---- the metadata files ----
+
+vow nth_item(j: Json, i: Int) -> Json { when j { JList(xs) => { if i < xs.len() { xs[i].clone() } else { Null } }, _ => Null } }
+
+vow mods_toml(text: String) -> Result<JarInfo, String> {
+    let doc = when take parse_toml(text) { Ok(d) => d, Err(e) => { return Err("mods.toml: {e}") } }
+    let first = doc.at("mods").nth_item(0)
+    var info = JarInfo { id: first.word_at("modId"), name: first.word_at("displayName"), version: first.word_at("version"), license: doc.word_at("license"), depends: [] }
+    for d in doc.at("dependencies").at(info.id).items() {
+        let kind = d.at("type")
+        let needed = if is_text(kind) { lower(kind.word()) == "required" } else { d.at("mandatory").is_true() }
+        let id = d.word_at("modId")
+        if needed && id != "" && !NOT_MODS.contains(id) { info.depends.push(id) }
+    }
+    Ok(info)
+}
+/// Line by line, for a file that is not proper TOML.
+vow mods_toml_lines(text: String) -> JarInfo {
+    var info = no_info()
+    var section = 0
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            var a = 0
+            var b = line.len()
+            while a < b && (line[a] == '[' || line[a] == ']') { a += 1 }
+            while b > a && (line[b - 1] == '[' || line[b - 1] == ']') { b -= 1 }
+            section = if section == 0 && line.slice(a, b).trim() == "mods" { 1 } else { 2 }
+            continue
+        }
+        when cut(line, "=") {
+            Some(h) => {
+                let v = h.b.trim()
+                if v == "" || (v[0] != '"' && v[0] != '\'') { continue }
+                when cut(v.slice(1, v.len()), if v[0] == '"' { "\"" } else { "'" }) {
+                    Some(q) => {
+                        let key = h.a.trim()
+                        if section == 0 && key == "license" { info.license = q.a.clone() }
+                        if section == 1 {
+                            if key == "modId" && info.id == "" { info.id = q.a.clone() }
+                            if key == "displayName" { info.name = q.a.clone() }
+                            if key == "version" { info.version = q.a.clone() }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    info
+}
+vow filled_in(i: JarInfo) -> Bool { i.id != "" && !i.id.contains("$\{") }
+/// The first file that reads and names a real mod.
+vow toml_info(tomls: List<String>) -> Result<JarInfo, String> {
+    var wrong = ""
+    for t in tomls {
+        when take mods_toml(t) {
+            Ok(i) => { if filled_in(i) { return Ok(i) } }
+            Err(e) => { if wrong == "" { wrong = e } }
+        }
+    }
+    let lines = tomls.map(|t| mods_toml_lines(t))
+    for i in lines { if filled_in(i) { return Ok(i.clone()) } }
+    for i in lines { if i.id != "" { return Ok(i.clone()) } }
+    Err(if wrong == "" { "mods.toml: no [[mods]] modId" } else { wrong })
+}
+vow fabric_info(text: String) -> Result<JarInfo, String> {
+    let v = when take strict_json(text) { Some(v) => v, None => { return Err("fabric.mod.json: does not parse") } }
+    let l = v.at("license")
+    var info = JarInfo { id: v.word_at("id"), name: v.word_at("name"), version: v.word_at("version"), license: "", depends: [] }
+    info.license = if is_list(l) { l.items().filter(|x| is_text(x)).map(|x| x.word()).join(" OR ") } else { l.word() }
+    for id in v.at("depends").names() { if !NOT_MODS.contains(id) && !id.starts_with("fabric") { info.depends.push(id.clone()) } }
+    Ok(info)
+}
+vow mcmod_info(text: String) -> Result<JarInfo, String> {
+    let v = when take strict_json(text) {
+        Some(v) => v
+        // Old files break lines inside text.
+        None => when take strict_json(escape_breaks(text)) { Some(v) => v, None => { return Err("mcmod.info: does not parse") } }
+    }
+    let first = if is_list(v) { v.nth_item(0) } else { v.at("modList").nth_item(0) }
+    Ok(JarInfo { id: first.word_at("modid"), name: first.word_at("name"), version: first.word_at("version"), license: "", depends: [] })
+}
+vow escape_breaks(s: String) -> String {
+    var out = ""
+    var quoted = false
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        if quoted && c == '\n' { out += "\\n" } else { out.push(c) }
+        if c == '"' {
+            quoted = !quoted
+        } else if quoted && c == '\\' && i + 1 < s.len() {
+            i += 1
+            out.push(s[i])
+        }
+        i += 1
+    }
+    out
+}
+/// A line of the first part of META-INF/MANIFEST.MF.
+vow manifest_value(manifest: String, key: String) -> String {
+    var value = ""
+    var found = false
+    for line in manifest.replace_all("\r\n", "\n").replace_all("\r", "\n").split("\n") {
+        if line == "" { break }
+        if line[0] == ' ' {
+            if found { value += line.slice(1, line.len()) }
+        } else if found {
+            break
+        } else {
+            when cut(line, ":") {
+                Some(h) => {
+                    if lower(h.a) == lower(key) {
+                        value = without(h.b, " ")
+                        found = true
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    value
+}
+
+vow census(files: List<String>) -> Census {
+    var c = Census { loot_tables: 0, structures: 0, textures: 0 }
+    for n in files {
+        let p = n.split("/")
+        if p.len() < 3 { continue }
+        if p[0] == "assets" && p[2] == "textures" && n.ending(".png") { c.textures += 1 }
+        if p[0] == "data" && (p[2] == "loot_table" || p[2] == "loot_tables") && n.ending(".json") { c.loot_tables += 1 }
+        if p[0] == "data" && (p[2] == "structure" || p[2] == "structures") && n.ending(".nbt") { c.structures += 1 }
+    }
+    c
+}

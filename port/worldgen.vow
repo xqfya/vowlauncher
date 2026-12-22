@@ -1,0 +1,655 @@
+// World generation from 1.21.1's formats to 26.3's: features, carvers, biomes,
+// structures and template pools. Types that structure mods wrote in Java become
+// vanilla's with extra `horizon:` keys where there is a faithful form. Port of
+// Horizon's horizon-port-pack: worldgen.rs, upgrade/, yung.rs and ctov.rs.
+import "formats.vow"
+import "processors.vow"
+
+record Upgrade {
+    mapped: Int, block_states: Int
+    unsupported: Map<String, Int>
+    rules_lost: Map<String, Int>
+    dropped: Map<String, Int>
+    carried: Map<String, Int>
+    rule_tests: Map<String, Int>
+    added_to: Map<String, Int>
+    left: Map<String, Int>
+    translated: Map<String, Int>
+}
+vow new_upgrade() -> Upgrade {
+    Upgrade { mapped: 0, block_states: 0, unsupported: new_map(), rules_lost: new_map(), dropped: new_map(), carried: new_map(), rule_tests: new_map(), added_to: new_map(), left: new_map(), translated: new_map() }
+}
+vow show_upgrade(u: Upgrade) -> Json {
+    JObject([
+        kv("mapped", int(u.mapped)), kv("block_states", int(u.block_states)), kv("unsupported", counts(u.unsupported)), kv("rules_lost", counts(u.rules_lost)),
+        kv("processors_dropped", counts(u.dropped)), kv("processors_carried", counts(u.carried)), kv("rule_tests_carried", counts(u.rule_tests)),
+        kv("added_to", counts(u.added_to)), kv("modifiers_left", counts(u.left)), kv("biome_modifiers_translated", counts(u.translated)),
+    ])
+}
+
+/// Changes one `data/<ns>/worldgen/<kind>/` file; whether anything changed.
+vow upgrade_world(kind: String, v: edit Json, r: edit Upgrade, set_tags: Map<String, List<String>>) -> Bool {
+    let states = block_states(edit v)
+    if states { r.block_states += 1 }
+    let before = v.clone()
+    if kind == "configured_feature" && v.has("config") { v = feature(v, edit r) }
+    if kind == "configured_carver" && v.has("config") { v = carver(v, edit r) }
+    if kind == "placed_feature" { v = placed(v, edit r) }
+    if kind == "biome" && (v.has("spawners") || is_object(v.at("carvers"))) { v = biome(v, edit r) }
+    let features = v != before
+    let renamed = renamed_ids(edit v)
+    let dropped = each_list(kind, edit v, edit |list| drop_java_processors(edit list, edit r.dropped))
+    upgrade_types(kind, edit v, edit r, set_tags) || states || features || dropped || renamed
+}
+
+/// 1.21.1 writes a state as { Name, Properties }, 26.3 as { id, properties }.
+vow block_states(v: edit Json) -> Bool {
+    if is_text(v.at("Name")) && v.names().all(|k| k == "Name" || k == "Properties") {
+        when take pull(edit v, "Name") { Some(n) => put(edit v, "id", n), None => {} }
+        when take pull(edit v, "Properties") { Some(p) => put(edit v, "properties", p), None => {} }
+        return true
+    }
+    change_all(edit v, edit |x| block_states(edit x))
+}
+
+// ---- features ----
+
+const REPLACED_FEATURES: List<String> = ["basalt_columns", "basalt_pillar", "coral_mushroom", "desert_well", "glowstone_blob", "kelp", "sea_pickle", "seagrass", "twisting_vines", "weeping_vines"]
+
+vow trapezoid(n: Int) -> Json { made([field("type", "minecraft:trapezoid"), kv("min", int(-n)), kv("max", int(n)), kv("plateau", int(0))]) }
+vow offset(xz: Int, y: Int) -> Json { made([field("type", "minecraft:offset"), kv("x", trapezoid(xz)), kv("y", trapezoid(y)), kv("z", trapezoid(xz))]) }
+vow counted(n: Int) -> Json { made([field("type", "minecraft:count"), kv("count", int(n))]) }
+vow selector(features: take List<Json>) -> Json { made([field("type", "minecraft:simple_random_selector"), kv("features", JList(features))]) }
+vow placed_at(f: take Json, placement: take List<Json>) -> Json { made([kv("feature", f), kv("placement", JList(placement))]) }
+
+vow patch(config: Json, r: edit Upgrade) -> Json {
+    let tries = whole_number(config.at("tries")).unwrap_or(128)
+    var placement = [counted(tries), offset(whole_number(config.at("xz_spread")).unwrap_or(7), whole_number(config.at("y_spread")).unwrap_or(3))]
+    let inner = config.at("feature")
+    if is_object(inner) {
+        let p = placed(inner, edit r)
+        for m in p.at("placement").items() { placement.push(m.clone()) }
+        return selector([placed_at(p.at("feature"), placement)])
+    }
+    selector([placed_at(selector([inner]), placement)])
+}
+vow nether_vegetation(config: Json, r: edit Upgrade) -> Json {
+    let w = max(1, whole_number(config.at("spread_width")).unwrap_or(1))
+    let h = max(1, whole_number(config.at("spread_height")).unwrap_or(1))
+    let nylium = made([field("type", "minecraft:matching_block_tag"), field("tag", "minecraft:nylium"), kv("offset", JList([int(0), int(-1), int(0)]))])
+    let air = made([field("type", "minecraft:matching_block_tag"), field("tag", "minecraft:air")])
+    let block = feature(made([field("type", "minecraft:simple_block"), kv("config", made([kv("to_place", config.at("state_provider"))]))]), edit r)
+    selector([placed_at(block, [
+        made([field("type", "minecraft:block_predicate_filter"), kv("predicate", nylium)]),
+        counted(w * w),
+        offset(w - 1, h - 1),
+        made([field("type", "minecraft:block_predicate_filter"), kv("predicate", air)]),
+    ])])
+}
+vow provider(t: String) -> String {
+    when t {
+        "weighted_state_provider" => "weighted"
+        "rotated_block_provider" => "rotated"
+        "randomized_int_state_provider" => "randomized_int"
+        "rule_based_state_provider" => "rule_based"
+        "noise_provider" => "noise"
+        "dual_noise_provider" => "dual_noise"
+        "noise_threshold_provider" => "noise_threshold"
+        _ => ""
+    }
+}
+vow tree_soil(v: edit Json) {
+    if !v.has("dirt_provider") { return }
+    let dirt = pull(edit v, "dirt_provider").unwrap_or(Null)
+    let force = is_true(pull(edit v, "force_dirt").unwrap_or(Null))
+    if v.has("below_trunk_provider") { return }
+    let plain = made([field("id", "minecraft:dirt")])
+    let plain2 = made([field("id", "minecraft:dirt"), kv("properties", JObject([]))])
+    if force {
+        put(edit v, "below_trunk_provider", dirt)
+    } else if dirt == plain || dirt == plain2 {
+        put(edit v, "below_trunk_provider", str("minecraft:soil_beneath_tree"))
+    } else {
+        let tag = made([field("type", "minecraft:matching_block_tag"), field("tag", "minecraft:cannot_replace_below_tree_trunk")])
+        let rule = made([kv("if_true", made([field("type", "minecraft:not"), kv("predicate", tag)])), kv("then", dirt)])
+        put(edit v, "below_trunk_provider", made([field("type", "minecraft:rule_based"), kv("rules", JList([rule]))]))
+    }
+}
+vow feature(v: Json, r: edit Upgrade) -> Json {
+    if !is_text(v.at("type")) { return v.clone() }
+    let t = bare(v.word_at("type"))
+    let config = v.at("config")
+    if t == "random_patch" || t == "flower" || t == "no_bonemeal_flower" { return patch(config, edit r) }
+    if t == "nether_forest_vegetation" { return nether_vegetation(config, edit r) }
+    if REPLACED_FEATURES.contains(t) { count(edit r.unsupported, "feature {t} (written as data in 26.3)") }
+    var out = JObject([kv("type", v.at("type"))])
+    if is_object(config) { for k in config.names() { put(edit out, k, config.at(k)) } }
+    inside_feature(edit out, edit r)
+    if t == "tree" { tree_soil(edit out) }
+    weighted_selector(edit out)
+    out
+}
+vow inside_feature(v: edit Json, r: edit Upgrade) {
+    if is_object(v) {
+        let t = bare(v.word_at("type"))
+        if t == "simple_state_provider" {
+            let state = v.at("state")
+            v = if is_text(state) { made([kv("id", state)]) } else { state }
+            return
+        }
+        if provider(t) != "" { put(edit v, "type", str("minecraft:{provider(t)}")) }
+        if v.has("placement") && v.has("feature") {
+            v = placed(v, edit r)
+            return
+        }
+    }
+    let list = is_list(v)
+    change_all(edit v, edit |x| {
+        if !list && x.has("config") && x.has("type") { x = feature(x, edit r) } else { inside_feature(edit x, edit r) }
+        false
+    })
+}
+vow placed(v: Json, r: edit Upgrade) -> Json {
+    var out = v.clone()
+    if is_object(out.at("feature")) { put(edit out, "feature", feature(out.at("feature"), edit r)) }
+    if is_list(out.at("placement")) {
+        change(edit out, "placement", edit |ms| change_all(edit ms, edit |m| {
+            if bare(m.word_at("type")) == "random_offset" {
+                let xz = if m.has("xz_spread") { m.at("xz_spread") } else { int(0) }
+                let y = if m.has("y_spread") { m.at("y_spread") } else { int(0) }
+                m = made([field("type", "minecraft:offset"), kv("x", xz.clone()), kv("y", y), kv("z", xz)])
+            }
+            false
+        }))
+    }
+    out
+}
+/// Lithostitched's weighted selector as 26.3's own.
+vow weighted_selector(v: edit Json) -> Bool {
+    if v.word_at("type") != "lithostitched:weighted_selector" || !is_list(v.at("features")) { return false }
+    change(edit v, "features", edit |fs| change_all(edit fs, edit |f| {
+        if !f.has("weight") || !f.has("data") { f = made([kv("data", f.clone()), kv("weight", int(1))]) }
+        false
+    }))
+    put(edit v, "type", str("minecraft:weighted_random_selector"))
+    true
+}
+
+// ---- carvers and biomes ----
+
+vow single(x: String) -> Json { JNumber(x.clone()) }
+vow carver(v: Json, r: edit Upgrade) -> Json {
+    if !is_text(v.at("type")) || !is_object(v.at("config")) { return v.clone() }
+    let t = bare(v.word_at("type"))
+    var o = v.at("config")
+    pull(edit o, "debug_settings")
+    let lava = pull(edit o, "lava_level")
+    let replaceable = pull(edit o, "replaceable")
+    when lava { Some(l) => { if l != made([kv("above_bottom", int(8))]) && l != made([kv("above_bottom", int(10))]) { count(edit r.rules_lost, "carver: lava_level (26.3 takes it from the aquifer)") } }, None => {} }
+    when replaceable { Some(x) => { if !is_word(x, "#minecraft:overworld_carver_replaceables") && !is_word(x, "#minecraft:nether_carver_replaceables") { count(edit r.rules_lost, "carver: replaceable (26.3 carves any stone)") } }, None => {} }
+    let y_scale = pull(edit o, "yScale")
+    var out = JObject([])
+    if t == "cave" || t == "nether_cave" {
+        let nether = t == "nether_cave"
+        put(edit out, "type", str("minecraft:cave"))
+        put(edit out, "count", made([field("type", "minecraft:very_biased_to_bottom"), kv("min_inclusive", int(0)), kv("max_inclusive", int(if nether { 9 } else { 14 }))]))
+        put(edit out, "thickness", made([field("type", "minecraft:trapezoid"), kv("min", single("0.0")), kv("max", single(if nether { "6.0" } else { "3.0" })), kv("plateau", single(if nether { "2.0" } else { "1.0" }))]))
+        if nether { put(edit out, "start_vertical_radius_multiplier", single("5.0")) } else { put(edit out, "weird_thickness_bias", JBool(true)) }
+        when take y_scale { Some(s) => put(edit out, "room_vertical_radius_multiplier", s), None => {} }
+    } else if t == "canyon" {
+        put(edit out, "type", str("minecraft:canyon"))
+        when take y_scale {
+            Some(s) => { if is_object(o.at("shape")) { change(edit o, "shape", edit |x| {
+                put(edit x, "y_scale", s.clone())
+                false
+            }) } }
+            None => {}
+        }
+    } else {
+        count(edit r.unsupported, "carver {t}")
+        put(edit out, "type", v.at("type"))
+    }
+    for k in o.names() { put(edit out, k, o.at(k)) }
+    out
+}
+vow spawner(s: edit Json) {
+    let low = pull(edit s, "minCount")
+    let high = pull(edit s, "maxCount")
+    when low { Some(a) => when high {
+        Some(b) => put(edit s, "count", if a == b { a.clone() } else { made([field("type", "minecraft:uniform"), kv("min_inclusive", a.clone()), kv("max_inclusive", b.clone())]) })
+        None => {}
+    }, None => {} }
+}
+vow biome(v: Json, r: edit Upgrade) -> Json {
+    var o = v.clone()
+    if !is_object(o) { return o }
+    let spawners = pull(edit o, "spawners").unwrap_or(Null)
+    let costs = pull(edit o, "spawn_costs").unwrap_or(JObject([]))
+    let probability = pull(edit o, "creature_spawn_probability").unwrap_or(Null)
+    if !o.has("attributes") { put(edit o, "attributes", JObject([])) }
+    if !is_object(o.at("attributes")) {
+        count(edit r.rules_lost, "biome: attributes is not an object")
+        return o
+    }
+    change(edit o, "attributes", edit |a| {
+        if is_object(spawners) {
+            var kinds = spawners.clone()
+            change_all(edit kinds, edit |list| {
+                if !is_list(list) { list = JList([]) }
+                change_all(edit list, edit |s| {
+                    spawner(edit s)
+                    false
+                })
+            })
+            put(edit a, "minecraft:gameplay/natural_mob_spawns", made([field("modifier", "overlay"), kv("argument", made([kv("spawn_costs", costs.clone()), kv("spawns_by_category", kinds)]))]))
+        }
+        if is_number(probability) && to_single(real_number(probability).unwrap_or(0.1)) != to_single(0.1) {
+            put(edit a, "minecraft:gameplay/creature_world_gen_spawn_probability", probability.clone())
+        }
+        false
+    })
+    biome_effects(edit o, edit r)
+    o
+}
+/// A colour as `#rrggbb`.
+vow color_text(c: Json) -> Json {
+    when whole_number(c) {
+        Some(n) => {
+            var out = "#"
+            for i in 0..6 {
+                let d = (n >> ((5 - i) * 4) & 15) as U8
+                out.push(if d < 10 { '0' + d } else { 'a' + d - 10 })
+            }
+            JString(out)
+        }
+        None => c.clone()
+    }
+}
+vow biome_effects(o: edit Json, r: edit Upgrade) {
+    let steps = o.at("carvers")
+    if is_object(steps) {
+        if steps.names().any(|s| s != "air" && is_list(steps.at(s)) && steps.at(s).size() > 0) { count(edit r.rules_lost, "biome: liquid carvers (26.3 carves air only)") }
+        put(edit o, "carvers", if steps.has("air") { steps.at("air") } else { JList([]) })
+    }
+    if !is_object(o.at("effects")) { return }
+    var effects = o.at("effects")
+    var moved = JObject([])
+    for k in ["sky_color", "fog_color", "water_fog_color"] { when take pull(edit effects, k) { Some(c) => put(edit moved, "minecraft:visual/{k}", color_text(c)), None => {} } }
+    var music = pull(edit effects, "music").unwrap_or(Null)
+    if is_object(music) {
+        pull(edit music, "replace_current_music")
+        put(edit moved, "minecraft:audio/background_music", made([kv("default", music)]))
+    }
+    var sounds = JObject([])
+    when take pull(edit effects, "mood_sound") { Some(s) => put(edit sounds, "mood", s), None => {} }
+    when take pull(edit effects, "ambient_sound") { Some(s) => put(edit sounds, "loop", s), None => {} }
+    when take pull(edit effects, "additions_sound") { Some(s) => put(edit sounds, "additions", s), None => {} }
+    if sounds.size() > 0 { put(edit moved, "minecraft:audio/ambient_sounds", sounds) }
+    when take pull(edit effects, "particle") {
+        Some(p) => put(edit moved, "minecraft:visual/ambient_particles", made([field("modifier", "append"), kv("argument", JList([made([kv("particle", p.at("options")), kv("probability", p.at("probability"))])]))]))
+        None => {}
+    }
+    for k in ["water_color", "grass_color", "foliage_color", "dry_foliage_color"] { if effects.has(k) { put(edit effects, k, color_text(effects.at(k))) } }
+    put(edit o, "effects", effects)
+    change(edit o, "attributes", edit |a| {
+        if is_object(a) { for k in moved.names() { if !a.has(k) { put(edit a, k, moved.at(k)) } } }
+        false
+    })
+}
+
+// ---- carvers written in Java ----
+
+/// The id of a carver file, or "".
+vow carver_id(name: String) -> String {
+    if !name.starts_with("data/") || !name.ending(".json") { return "" }
+    let p = name.slice(0, name.len() - 5).split("/")
+    if p.len() < 5 || p[2] != "worldgen" || (p[3] != "configured_carver" && p[3] != "carver") { return "" }
+    var rest: List<String> = []
+    for i in 4..p.len() { rest.push(p[i].clone()) }
+    "{p[1]}:{rest.join("/")}"
+}
+/// A carver's type, if it is not one of vanilla's.
+vow java_carver_type(v: Json) -> Option<String> {
+    let t = v.at("type")
+    if !is_text(t) || ["cave", "nether_cave", "canyon"].contains(bare(t.word())) { None } else { Some(t.word()) }
+}
+vow java_carver(c: Json, carvers: Map<String, String>) -> Bool {
+    if is_text(c) { carvers.contains(if c.word().contains(":") { c.word() } else { "minecraft:{c.word()}" }) } else { is_some(java_carver_type(c)) }
+}
+vow drop_carvers(biome: edit Json, carvers: Map<String, String>) -> Bool {
+    let list = biome.at("carvers")
+    if is_list(list) {
+        let kept = list.items().filter(|c| !java_carver(c, carvers))
+        if kept.len() == list.size() { return false }
+        put(edit biome, "carvers", JList(kept))
+        return true
+    }
+    if biome.has("carvers") && java_carver(list, carvers) {
+        put(edit biome, "carvers", JList([]))
+        return true
+    }
+    false
+}
+
+// ---- structures, sets and pools of the structure libraries ----
+
+const TERRAIN: String = "enhanced_terrain_adaptation"
+const HORIZON_TERRAIN: String = "horizon:enhanced_terrain_adaptation"
+const YUNG_JIGSAW: String = "yungsapi:yung_jigsaw"
+const YUNG_ELEMENT: String = "yungsapi:yung_single_element"
+
+vow yung_active(v: Json, f: String) -> Bool {
+    let x = v.at(f)
+    when x {
+        Null => false
+        JBool(b) => b
+        JObject(_) => x.word_at("type") != "yungsapi:none"
+        _ => true
+    }
+}
+/// Which generic jigsaw this is: "moogs", "repurposed" or "".
+vow jigsaw_library(t: String) -> String {
+    when t {
+        "moogs_structures:moogs_structures_generic_jigsaw_structure" => "moogs"
+        "moogs_structures:moogs_structures_generic_nether_jigsaw_structure" => "moogs"
+        "repurposed_structures:generic_jigsaw_structure" => "repurposed"
+        "repurposed_structures:generic_nether_jigsaw_structure" => "repurposed"
+        "repurposed_structures:generic_mineshaft" => "repurposed"
+        "repurposed_structures:city_nether_structure" => "repurposed"
+        "repurposed_structures:shipwreck_nether_structure" => "repurposed"
+        "repurposed_structures:stronghold_end" => "repurposed"
+        _ => ""
+    }
+}
+vow upgrade_types(kind: String, v: edit Json, r: edit Upgrade, set_tags: Map<String, List<String>>) -> Bool {
+    let t = v.word_at("type")
+    if kind == "structure" && t == YUNG_JIGSAW {
+        for f in ["adapt_noise", "max_y", "min_y", TERRAIN] { if yung_active(v, f) { count(edit r.rules_lost, "{YUNG_JIGSAW} {f}") } }
+        return false
+    }
+    var changed = false
+    if t == "lithostitched:weighted_selector" {
+        changed = weighted_selector(edit v)
+    } else if kind == "structure" {
+        changed = upgrade_structure(edit v, t, edit r)
+    } else if kind == "structure_set" {
+        let p = v.at("placement").word_at("type")
+        if p == "moogs_structures:advanced_random_spread" || p == "repurposed_structures:advanced_random_spread" {
+            change(edit v, "placement", edit |x| {
+                if p.starts_with("moogs") { moogs_spacing(edit x, edit r.rules_lost) }
+                placement_rules(edit x, set_tags, edit r.rules_lost)
+                put(edit x, "type", str("minecraft:random_spread"))
+                true
+            })
+            changed = true
+        } else if p == "mostructures:type" {
+            changed = change(edit v, "placement", edit |x| mo_placement(edit x, edit r.rules_lost))
+        } else if is_text(v.at("placement").at("type")) && !p.starts_with("minecraft:") {
+            count(edit r.unsupported, p)
+        }
+    } else if kind == "template_pool" && is_list(v.at("elements")) {
+        changed = change(edit v, "elements", edit |es| change_all(edit es, edit |e| change(edit e, "element", edit |x| {
+            if is_list(x.at("elements")) { change(edit x, "elements", edit |xs| change_all(edit xs, edit |y| pool_element(edit y, edit r))) } else { pool_element(edit x, edit r) }
+        })))
+    }
+    if changed { r.mapped += 1 }
+    changed
+}
+vow upgrade_structure(v: edit Json, t: String, r: edit Upgrade) -> Bool {
+    if t == "lithostitched:jigsaw" {
+        lithostitched_jigsaw(edit v, edit r.rules_lost)
+        return true
+    }
+    let library = jigsaw_library(t)
+    if library != "" {
+        var limited = piece_limited(edit v, library)
+        if t == "repurposed_structures:generic_mineshaft" { put(edit limited, "layout", str("mineshaft")) }
+        start_checks(edit v, if library == "moogs" { "top" } else { "lowest" })
+        let own = pull(edit v, TERRAIN)
+        if library == "moogs" {
+            var kernel = made([kv("kernel_size", int(0)), kv("kernel_distance", int(0)), field("top", "none"), field("bottom", "none")])
+            when own { Some(a) => { if moogs_terrain(a, edit r.rules_lost) { kernel = a.clone() } }, None => {} }
+            put(edit kernel, "rigid_junctions", JBool(false))
+            put(edit v, HORIZON_TERRAIN, kernel)
+        } else if is_some(own) {
+            count(edit r.rules_lost, TERRAIN)
+        }
+        let check = when t {
+            "repurposed_structures:city_nether_structure" => "city_nether"
+            "repurposed_structures:shipwreck_nether_structure" => "shipwreck_nether"
+            "repurposed_structures:stronghold_end" => "stronghold_end"
+            _ => ""
+        }
+        if check != "" {
+            var checks = v.at("horizon:start_checks")
+            if !is_object(checks) { checks = JObject([]) }
+            put(edit checks, "repurposed", str(check))
+            put(edit v, "horizon:start_checks", checks)
+        }
+        put(edit v, "horizon:piece_limited", limited)
+        put(edit v, "type", str("minecraft:jigsaw"))
+        return true
+    }
+    if t == "mostructures:generic" {
+        let range = whole_number(pull(edit v, "heightRange").unwrap_or(Null)).unwrap_or(-1)
+        if range >= 0 { put(edit v, "horizon:start_checks", made([kv("terrain_radius", int(2)), kv("terrain_range", int(range))])) }
+        put(edit v, "type", str("minecraft:jigsaw"))
+        return true
+    }
+    if t == "formations:simple" {
+        put(edit v, "type", str("horizon:formations"))
+        return true
+    }
+    if t == "formations:pieced" {
+        let pool = pull(edit v, "start_pool").unwrap_or(Null)
+        var pieced = JObject([])
+        for k in ["max_depth", "max_distance_from_center"] { put(edit pieced, k, pull(edit v, k).unwrap_or(Null)) }
+        put(edit v, "template", pool)
+        put(edit v, "horizon:pieced", pieced)
+        put(edit v, "type", str("horizon:formations"))
+        return true
+    }
+    if is_text(v.at("type")) && !t.starts_with("minecraft:") { count(edit r.unsupported, t) }
+    false
+}
+vow lithostitched_jigsaw(v: edit Json, lost: edit Map<String, Int>) {
+    put(edit v, "type", str("minecraft:jigsaw"))
+    let size = v.at("size")
+    var n = whole_number(size)
+    if !is_null(size) && !is_number(size) {
+        count(edit lost, "lithostitched:jigsaw size provider")
+        n = whole_number(size.at("max_inclusive"))
+        if !is_some(n) { n = whole_number(size.at("value")) }
+    }
+    when n {
+        Some(k) => {
+            if k > 20 { count(edit lost, "lithostitched:jigsaw size over 20") }
+            put(edit v, "size", int(max(0, min(20, k))))
+        }
+        None => {}
+    }
+    when take pull(edit v, "start_projection") {
+        Some(p) => {
+            if is_text(p) && p.word() != "floor" && p.word() != "ceiling" {
+                if !v.has("project_start_to_heightmap") { put(edit v, "project_start_to_heightmap", p) }
+            } else {
+                count(edit lost, "lithostitched:jigsaw start_projection")
+            }
+        }
+        None => {}
+    }
+    if is_true(pull(edit v, "fixed_rotation").unwrap_or(Null)) { count(edit lost, "lithostitched:jigsaw fixed_rotation") }
+}
+vow is_count(j: Json) -> Bool { when j { JNumber(n) => all_digits(n), _ => false } }
+vow moogs_terrain(a: Json, lost: edit Map<String, Int>) -> Bool {
+    let ok = is_count(a.at("kernel_size")) && is_count(a.at("kernel_distance")) && is_text(a.at("top")) && is_text(a.at("bottom"))
+    if !ok { count(edit lost, TERRAIN) }
+    ok
+}
+vow start_checks(v: edit Json, liquid: String) {
+    var checks = JObject([])
+    when take pull(edit v, "valid_biome_radius_check") { Some(n) => put(edit checks, "biome_radius", n), None => {} }
+    when take pull(edit v, "terrain_height_radius_check") { Some(n) => put(edit checks, "terrain_radius", n), None => {} }
+    when take pull(edit v, "allowed_terrain_height_range") { Some(n) => put(edit checks, "terrain_range", n), None => {} }
+    if is_true(pull(edit v, "cannot_spawn_in_liquid").unwrap_or(Null)) { put(edit checks, "liquid", str(liquid)) }
+    let y = v.at("y_allowance")
+    if y.has("min_y_allowed") { put(edit checks, "min_y", y.at("min_y_allowed")) }
+    if y.has("max_y_allowed") { put(edit checks, "max_y", y.at("max_y_allowed")) }
+    // The piece-limited layout keeps the rest.
+    for f in ["vertical_distance_from_start_piece", "y_allowance", "burying_type", "use_bounding_box_hack", "pools_that_ignore_boundaries"] { pull(edit v, f) }
+    if checks.size() > 0 { put(edit v, "horizon:start_checks", checks) }
+}
+vow piece_limited(v: edit Json, library: String) -> Json {
+    var out = JObject([field("library", library)])
+    let y = v.at("y_allowance")
+    if y.has("min_y_allowed") { put(edit out, "min_y", y.at("min_y_allowed")) }
+    if y.has("max_y_allowed") { put(edit out, "max_y", y.at("max_y_allowed")) }
+    if is_text(v.at("burying_type")) { put(edit out, "burying", str(lower(v.word_at("burying_type")))) }
+    if is_true(v.at("cannot_spawn_in_liquid")) { put(edit out, "no_liquid", JBool(true)) }
+    if is_list(v.at("pools_that_ignore_boundaries")) { put(edit out, "ignore_bounds_pools", v.at("pools_that_ignore_boundaries")) }
+    if is_true(v.at("use_bounding_box_hack")) { put(edit v, "use_expansion_hack", JBool(true)) }
+    when take pull(edit v, "land_search_direction") { Some(s) => put(edit out, "land_search", if is_text(s) { str(lower(s.word())) } else { Null }), None => {} }
+    when take pull(edit v, "ledge_offset_y") { Some(l) => put(edit out, "ledge_offset_y", l), None => {} }
+    out
+}
+/// How often each piece of a structure may appear, from the libraries' own files.
+vow pieces_of(v: Json) -> Json {
+    var out: List<Json> = []
+    for p in v.at("pieces_spawn_counts").items() {
+        if !is_text(p.at("nbt_piece_name")) { continue }
+        var e = JObject([kv("name", p.at("nbt_piece_name"))])
+        if is_number(p.at("always_spawn_this_many")) { put(edit e, "required", p.at("always_spawn_this_many")) }
+        if is_number(p.at("never_spawn_more_than_this_many")) { put(edit e, "max", p.at("never_spawn_more_than_this_many")) }
+        if is_number(p.at("minimum_distance_from_center_piece")) { put(edit e, "min_depth", p.at("minimum_distance_from_center_piece")) }
+        out.push(e)
+    }
+    JList(out)
+}
+vow rounded(x: Float) -> Int { if x < 0.0 { -(floor(0.5 - x) as Int) } else { floor(x + 0.5) as Int } }
+vow moogs_spacing(p: edit Json, lost: edit Map<String, Int>) {
+    let spacing = max(1, rounded(real_number(p.at("spacing")).unwrap_or(0.0) * 1.65))
+    let separation = min(spacing - 1, rounded(real_number(p.at("separation")).unwrap_or(0.0) * 1.65))
+    put(edit p, "spacing", int(spacing))
+    put(edit p, "separation", int(separation))
+    if is_some(pull(edit p, "when_replacing")) { count(edit lost, "when_replacing") }
+}
+vow placement_rules(p: edit Json, set_tags: Map<String, List<String>>, lost: edit Map<String, Int>) {
+    when take pull(edit p, "min_distance_from_world_origin") { Some(d) => put(edit p, "horizon:min_distance_from_world_origin", d), None => {} }
+    for key in ["super_exclusion_zone", "enhanced_exclusion_zone"] {
+        when take pull(edit p, key) {
+            Some(zone) => {
+                let other = zone.at("other_set")
+                var sets: List<String> = []
+                if is_text(other) {
+                    if other.word().starts_with("#") { sets = set_tags.get(other.word().slice(1, other.word().len())).unwrap_or(sets) } else { sets.push(other.word()) }
+                }
+                for s in other.items() { if is_text(s) { sets.push(s.word()) } }
+                if sets.len() == 0 { count(edit lost, key) } else { put(edit p, "horizon:exclusion_zone", made([kv("other_sets", strs(sets)), kv("chunk_count", zone.at("chunk_count"))])) }
+                return
+            }
+            None => {}
+        }
+    }
+}
+record Spread { key: String, spacing: Int, separation: Int }
+/// Mo' Structures keeps its spacing in its config; these are its defaults.
+const MO_SPREADS: List<Spread> = [
+    Spread { key: "abandoned_church", spacing: 33, separation: 20 }, Spread { key: "air_balloon", spacing: 22, separation: 12 },
+    Spread { key: "barn_house", spacing: 32, separation: 16 }, Spread { key: "big_pyramid", spacing: 32, separation: 25 },
+    Spread { key: "ice_tower", spacing: 28, separation: 20 }, Spread { key: "jungle_pyramid", spacing: 25, separation: 22 },
+    Spread { key: "killer_bunny_castle", spacing: 32, separation: 22 }, Spread { key: "lighthouse", spacing: 24, separation: 14 },
+    Spread { key: "moai", spacing: 17, separation: 15 }, Spread { key: "pillager_factory", spacing: 34, separation: 16 },
+    Spread { key: "pillager_mines", spacing: 40, separation: 27 }, Spread { key: "pirate_ship", spacing: 32, separation: 16 },
+    Spread { key: "tavern", spacing: 26, separation: 16 }, Spread { key: "the_castle_in_the_sky", spacing: 32, separation: 22 },
+    Spread { key: "villager_market", spacing: 32, separation: 16 }, Spread { key: "villager_tower", spacing: 26, separation: 16 },
+    Spread { key: "sphinx", spacing: 24, separation: 16 },
+]
+vow mo_placement(p: edit Json, lost: edit Map<String, Int>) -> Bool {
+    for s in MO_SPREADS {
+        if s.key != p.word_at("config_key") { continue }
+        pull(edit p, "config_key")
+        put(edit p, "spacing", int(s.spacing))
+        put(edit p, "separation", int(s.separation))
+        let sets = pull(edit p, "structure_set_to_avoid").unwrap_or(Null).items().filter(|x| is_text(x))
+        if sets.len() > 0 { put(edit p, "horizon:exclusion_zone", made([kv("other_sets", JList(sets)), kv("chunk_count", int(3)), kv("their_zones", JBool(false))])) }
+        put(edit p, "type", str("minecraft:random_spread"))
+        return true
+    }
+    count(edit lost, "config_key")
+    false
+}
+vow pool_element(x: edit Json, r: edit Upgrade) -> Bool {
+    let t = x.word_at("element_type")
+    if t == YUNG_ELEMENT {
+        for f in ["condition", TERRAIN, "modifiers"] { if yung_active(x, f) { count(edit r.rules_lost, "{YUNG_ELEMENT} {f}") } }
+        return true
+    }
+    if t == "lithostitched:guaranteed" { return true }
+    if t == "lithostitched:limited" || t == "lithostitched:delegating" {
+        if t == "lithostitched:limited" && is_some(whole_number(x.at("limit"))) { return true }
+        count(edit r.rules_lost, t)
+        x = x.at("delegate")
+        if x.word_at("element_type").starts_with("lithostitched:") { pool_element(edit x, edit r) }
+        return true
+    }
+    let to = when t {
+        "moogs_structures:versioned_single_pool_element" => "minecraft:single_pool_element"
+        "repurposed_structures:legacy_ocean_bottom_single_pool_element" => "minecraft:legacy_single_pool_element"
+        "empty_pool_element" => "minecraft:empty_pool_element"
+        "formations:single_pool_element" => "minecraft:single_pool_element"
+        _ => ""
+    }
+    if to == "" {
+        if is_text(x.at("element_type")) && !t.starts_with("minecraft:") { count(edit r.unsupported, t) }
+        return false
+    }
+    if t.starts_with("moogs_structures:") {
+        when take pull(edit x, TERRAIN) { Some(a) => { if moogs_terrain(a, edit r.rules_lost) { put(edit x, HORIZON_TERRAIN, a) } }, None => {} }
+    }
+    if t.starts_with("formations:") { put(edit x, "horizon:ground_level", pull(edit x, "ground_level").unwrap_or(int(1))) }
+    put(edit x, "element_type", str(to))
+    true
+}
+
+/// The `#c:` tags in it, without the `#c:`.
+vow convention_tags(v: Json, out: edit List<String>) {
+    when v {
+        JString(s) => { if s.starts_with("#c:") { add_word(edit out, s.slice(3, s.len())) } }
+        JList(xs) => { for x in xs { convention_tags(x, edit out) } }
+        JObject(ms) => { for m in ms { convention_tags(m.value, edit out) } }
+        _ => {}
+    }
+}
+/// Every set tag with the tags it includes written out.
+vow expand_tags(raw: Map<String, List<String>>) -> Map<String, List<String>> {
+    var all: Map<String, List<String>> = new_map()
+    for tag in raw.keys {
+        var out: List<String> = []
+        var seen: List<String> = []
+        var todo = [tag.clone()]
+        while todo.len() > 0 {
+            let t = todo.take_last()
+            if seen.contains(t) { continue }
+            seen.push(t.clone())
+            for e in raw.get(t).unwrap_or([]) { if e.starts_with("#") { todo.push(e.slice(1, e.len())) } else { add_word(edit out, e) } }
+        }
+        all.insert(tag.clone(), out)
+    }
+    all
+}
+
+/// The villages and outposts that Choice Theorem's Overhauled Village adds to
+/// vanilla's sets in its Java code.
+record Entry3 { structure: String, weight: Int }
+vow ctov_villages() -> List<Entry3> {
+    let kinds = ["beach", "christmas", "desert", "desert_oasis", "dark_forest", "jungle", "jungle_tree", "mesa", "mesa_fortified", "mountain", "mountain_alpine", "mushroom", "plains", "plains_fortified", "savanna", "savanna_na", "snowy_igloo", "swamp", "swamp_fortified", "taiga", "taiga_fortified"]
+    var out: List<Entry3> = []
+    for size in ["small", "medium", "large"] {
+        let weight = if size == "small" { 10 } else if size == "medium" { 4 } else { 1 }
+        for k in kinds { out.push(Entry3 { structure: "ctov:{size}/village_{k}", weight: weight }) }
+    }
+    out
+}
+vow ctov_outposts() -> List<Entry3> {
+    ["beach", "dark_forest", "desert", "jungle", "badlands", "mountain", "plains", "savanna", "snowy", "swamp", "taiga"].map(|k| Entry3 { structure: "ctov:pillager_outpost_{k}", weight: 1 })
+}

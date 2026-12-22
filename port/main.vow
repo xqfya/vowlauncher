@@ -1,0 +1,29 @@
+// Converts a Minecraft mod for Horizon: vow run port/main.vow mod.jar folder
+import "../lib/system.vow"
+import "../lib/zip.vow"
+import "check.vow"
+
+vow main() uses Console, File, Env {
+    let a = args()
+    if a.len() != 2 {
+        print("usage: port <mod.jar> <folder>")
+        exit(2)
+    }
+    when read_file(a[0]) {
+        Ok(jar) => when port_jar(jar, last_part(a[0].replace_all("\\", "/"), "/"), a[1]) {
+            Ok(c) => {
+                print("{c.id}: {verdict_name(c)}. {c.summary}")
+                for p in c.ports { print("  ports: {p}") }
+                for s in c.skipped { print("  skipped: {s}") }
+            }
+            Err(e) => {
+                eprint(e)
+                exit(1)
+            }
+        }
+        Err(e) => {
+            eprint(e)
+            exit(1)
+        }
+    }
+}

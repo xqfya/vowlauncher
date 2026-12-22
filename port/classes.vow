@@ -1,0 +1,262 @@
+// What a mod's Java does, told from its class files without running or
+// decompiling them: what each class extends, which methods it has, and which
+// parts of the game it names. Port of Horizon's horizon-port-pack/src/classes.rs.
+import "value.vow"
+
+record Class {
+    name: String, parent: String, faces: List<String>, methods: List<String>
+    /// Every class it names.
+    refs: List<String>
+    mixin: Bool
+}
+/// What a mod's code adds, in Horizon's order.
+const FEATURES: List<String> = ["block-behaviour", "block-shape", "item-behaviour", "block-entity", "menu", "entity", "screen", "renderer", "worldgen", "recipe", "effect", "enchantment", "particle", "command", "network", "events", "mixin", "unread"]
+const FEATURE_ONE: List<String> = [
+    "block with behaviour of its own (use, ticks, collisions)", "block with a shape of its own: it ports with its template's", "item with behaviour of its own (use, on hit)",
+    "block entity (machine, container or animated block)", "menu (a container screen)", "mob or entity", "screen of its own", "renderer or model in code",
+    "worldgen feature or structure type in code", "recipe type of its own (its recipes don't craft)", "status effect", "enchantment effect in code", "particle type",
+    "command", "network message", "game event it reacts to", "Mixin (a patch to the game's code)", "class extending the game under obfuscated names",
+]
+const FEATURE_MANY: List<String> = [
+    "blocks with behaviour of their own (use, ticks, collisions)", "blocks with shapes of their own: they port with their templates'", "items with behaviour of their own (use, on hit)",
+    "block entities (machines, containers, animated blocks)", "menus (container screens)", "mobs or entities", "screens of its own", "renderers or models in code",
+    "worldgen features or structure types in code", "recipe types of its own (their recipes don't craft)", "status effects", "enchantment effects in code", "particle types",
+    "commands", "network messages", "game events it reacts to", "Mixins (patches to the game's code)", "classes extending the game under obfuscated names",
+]
+const BLOCK_BEHAVIOUR: Int = 0
+const BLOCK_SHAPE: Int = 1
+const ITEM_BEHAVIOUR: Int = 2
+const BLOCK_ENTITY: Int = 3
+const MENU: Int = 4
+const ENTITY: Int = 5
+const SCREEN: Int = 6
+const RENDERER: Int = 7
+const WORLDGEN: Int = 8
+const RECIPE: Int = 9
+const EFFECT: Int = 10
+const ENCHANTMENT: Int = 11
+const PARTICLE: Int = 12
+const COMMAND: Int = 13
+const NETWORK: Int = 14
+const EVENTS: Int = 15
+const MIXIN: Int = 16
+const UNREAD: Int = 17
+
+/// Methods that only say how a block or item looks: its template does the same.
+const BLOCK_LOOKS: List<String> = ["codec", "createBlockStateDefinition", "getStateForPlacement", "rotate", "mirror", "getRenderShape", "skipRendering", "getShadeBrightness", "propagatesSkylightDown", "getCloneItemStack", "isPathfindable", "getFluidState", "updateShape", "canBeReplaced", "getLightBlock", "useShapeForLightOcclusion", "getDescriptionId", "animateTick"]
+const BLOCK_SHAPES: List<String> = ["getShape", "getCollisionShape", "getVisualShape", "getOcclusionShape", "getInteractionShape", "getBlockSupportShape"]
+const ITEM_LOOKS: List<String> = ["appendHoverText", "getName", "isFoil", "getDescriptionId", "getBarColor", "getBarWidth"]
+
+record JavaCode {
+    classes: Int
+    /// How many of each of `FEATURES`.
+    features: List<Int>
+    events: List<String>
+    /// Blocks and items with behaviour, and the methods that give it.
+    examples: Map<String, List<String>>
+}
+
+vow big_end(s: String, at: Int, n: Int) -> Int {
+    if at < 0 || at + n > s.len() { return 0 }
+    var v = 0
+    for i in 0..n { v = v << 8 | (s[at + i] as Int) }
+    v
+}
+
+vow parse_class(d: String) -> Option<Class> {
+    if d.len() < 24 || big_end(d, 0, 4) != 0xCAFEBABE { return None }
+    let total = big_end(d, 8, 2)
+    // Where each text starts, and what each class entry points to.
+    var texts = filled(total + 1, -1)
+    var class_of = filled(total + 1, 0)
+    var at = 10
+    var i = 1
+    while i < total {
+        if at >= d.len() { return None }
+        let tag = d[at] as Int
+        if tag == 1 {
+            texts[i] = at + 1
+            at += 3 + big_end(d, at + 1, 2)
+        } else if tag == 7 {
+            class_of[i] = big_end(d, at + 1, 2)
+            at += 3
+        } else if tag == 8 || tag == 16 || tag == 19 || tag == 20 {
+            at += 3
+        } else if tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18 {
+            at += 5
+        } else if tag == 15 {
+            at += 4
+        } else if tag == 5 || tag == 6 {
+            at += 9
+            i += 1
+        } else {
+            return None
+        }
+        i += 1
+    }
+    if at + 8 > d.len() { return None }
+    var c = Class { name: "", parent: "", faces: [], methods: [], refs: [], mixin: false }
+    c.name = class_text(d, texts, class_of, big_end(d, at + 2, 2))
+    c.parent = class_text(d, texts, class_of, big_end(d, at + 4, 2))
+    let faces = big_end(d, at + 6, 2)
+    at += 8
+    for f in 0..faces {
+        c.faces.push(class_text(d, texts, class_of, big_end(d, at, 2)))
+        at += 2
+    }
+    for kind in 0..2 {
+        let n = big_end(d, at, 2)
+        at += 2
+        for m in 0..n {
+            if at + 8 > d.len() { return None }
+            let name = pool_word(d, texts, big_end(d, at + 2, 2))
+            if kind == 1 && name != "" && name[0] != '<' && !name.starts_with("lambda$") { c.methods.push(name) }
+            let extras = big_end(d, at + 6, 2)
+            at += 8
+            for x in 0..extras {
+                at += 6 + big_end(d, at + 2, 4)
+                if at > d.len() { return None }
+            }
+        }
+    }
+    for k in 1..total {
+        if class_of[k] > 0 {
+            let r = pool_word(d, texts, class_of[k])
+            if r != "" && r[0] != '[' { c.refs.push(r) }
+        }
+        if texts[k] > 0 && d.has_at(texts[k], "\0#Lorg/spongepowered/asm/mixin/Mixin;") { c.mixin = true }
+    }
+    Some(c)
+}
+vow pool_word(d: String, texts: List<Int>, i: Int) -> String {
+    if i <= 0 || i >= texts.len() || texts[i] < 0 { return "" }
+    let start = texts[i] + 2
+    let end = start + big_end(d, texts[i], 2)
+    if end > d.len() { "" } else { d.slice(start, end) }
+}
+vow class_text(d: String, texts: List<Int>, class_of: List<Int>, i: Int) -> String {
+    if i <= 0 || i >= class_of.len() { "" } else { pool_word(d, texts, class_of[i]) }
+}
+
+vow all_digits(s: String) -> Bool { s != "" && is_some(parse_digits(s)) }
+vow parse_digits(s: String) -> Option<Unit> {
+    for i in 0..s.len() { if !is_digit(s[i]) { return None } }
+    Some(unit())
+}
+vow obfuscated_method(m: String) -> Bool {
+    all_digits(without(m, "method_")) && m.starts_with("method_") || m.starts_with("m_") && m.ending("_") && m.len() > 3 && all_digits(m.slice(2, m.len() - 1))
+}
+
+/// What a class of the game is, from its package; -1 for the rest.
+vow kind_of_game_class(name: String) -> Int {
+    if !name.starts_with("net/minecraft/") { return -1 }
+    let rest = name.slice(14, name.len())
+    if rest.starts_with("class_") { return UNREAD }
+    let simple = last_part(rest, "/")
+    let p = if simple.len() < rest.len() { rest.slice(0, rest.len() - simple.len() - 1) } else { "" }
+    if p == "world/level/block/entity" { return BLOCK_ENTITY }
+    if p.starts_with("world/level/block") { return BLOCK_BEHAVIOUR }
+    if p == "world/inventory" && simple.ending("Menu") { return MENU }
+    if p.starts_with("world/entity") { return ENTITY }
+    if p.starts_with("world/item/crafting") { return RECIPE }
+    if p.starts_with("world/item/enchantment") { return ENCHANTMENT }
+    if p.starts_with("world/item") { return ITEM_BEHAVIOUR }
+    if p.starts_with("world/level/levelgen") { return WORLDGEN }
+    if p == "world/effect" { return EFFECT }
+    if p.starts_with("client/gui/screens") || p.starts_with("client/gui/components") { return SCREEN }
+    if p.starts_with("client/renderer") || p.starts_with("client/model") { return RENDERER }
+    if p.starts_with("client/particle") || p.starts_with("core/particles") { return PARTICLE }
+    -1
+}
+/// Events a mod uses only to register what it has.
+vow registration_event(name: String) -> Bool {
+    let simple = last_part(name, "/")
+    for k in ["BuildCreativeModeTabContentsEvent", "RegisterEvent", "Register", "Lifecycle", "ModConfigEvent", "AddPackFindersEvent", "ItemGroupEvents", "ClientLifecycleEvents", "ServerLifecycleEvents"] {
+        if simple.contains(k) { return true }
+    }
+    name.contains("/lifecycle/") || name.contains("/registries/") || name.contains("/registry/")
+}
+
+vow add_new(xs: edit List<String>, x: String) { if !xs.contains(x) { xs.push(x.clone()) } }
+
+vow read_code(classes: List<Class>) -> JavaCode {
+    var own: Map<String, Int> = new_map()
+    for i, c in classes { own.insert(c.name.clone(), i) }
+    var ordered = own.keys.clone()
+    ordered.sort()
+    var code = JavaCode { classes: own.len(), features: filled(FEATURES.len(), 0), events: [], examples: new_map() }
+    var events: Map<String, Int> = new_map()
+    for name in ordered {
+        let c = classes[own.get(name).unwrap_or(0)].clone()
+        for r in c.refs {
+            if (r.starts_with("net/neoforged/neoforge/event/") || r.starts_with("net/minecraftforge/event/") || r.starts_with("net/fabricmc/fabric/api/event/") || r.starts_with("net/fabricmc/fabric/api/entity/event/")) && !registration_event(r) {
+                events.insert(last_part(r, "/").split("$")[0].clone(), 1)
+            }
+            if r.starts_with("com/mojang/brigadier/") && code.features[COMMAND] == 0 { code.features[COMMAND] = 1 }
+        }
+    }
+    let commands = code.features[COMMAND]
+    code.features[COMMAND] = 0
+    for name in ordered {
+        let c = classes[own.get(name).unwrap_or(0)].clone()
+        if c.mixin {
+            code.features[MIXIN] += 1
+            continue
+        }
+        // Up to the first class outside the jar.
+        var methods: List<String> = []
+        for m in c.methods { add_new(edit methods, m) }
+        var base = c.parent.clone()
+        var seen = 0
+        while seen < 64 {
+            when own.get(base) {
+                Some(p) => {
+                    for m in classes[p].methods { add_new(edit methods, m) }
+                    base = classes[p].parent.clone()
+                }
+                None => break
+            }
+            seen += 1
+        }
+        var kind = kind_of_game_class(base)
+        if kind < 0 {
+            for f in c.faces {
+                if f == "net/minecraft/network/protocol/common/custom/CustomPacketPayload" { kind = NETWORK } else if f == "net/minecraft/world/MenuProvider" { kind = MENU }
+                if kind >= 0 { break }
+            }
+        }
+        if kind < 0 { continue }
+        if kind == BLOCK_BEHAVIOUR || kind == ITEM_BEHAVIOUR {
+            var does = if kind == BLOCK_BEHAVIOUR { methods.filter(|m| !BLOCK_LOOKS.contains(m) && !BLOCK_SHAPES.contains(m)) } else { methods.filter(|m| !ITEM_LOOKS.contains(m)) }
+            if does.len() > 0 {
+                does.sort()
+                if kind == BLOCK_BEHAVIOUR && does.any(|m| obfuscated_method(m)) { kind = UNREAD }
+                code.examples.insert(last_part(c.name, "/"), does)
+            } else if kind == BLOCK_BEHAVIOUR && methods.any(|m| BLOCK_SHAPES.contains(m)) {
+                kind = BLOCK_SHAPE
+            } else {
+                continue
+            }
+        } else if kind == UNREAD && methods.len() == 0 {
+            continue
+        }
+        code.features[kind] += 1
+    }
+    if code.features[COMMAND] == 0 { code.features[COMMAND] = commands }
+    code.events = events.keys.clone()
+    code.events.sort()
+    if code.events.len() > 0 { code.features[EVENTS] = code.events.len() }
+    code
+}
+/// Whether it does more than register blocks and items.
+vow behaves(c: JavaCode) -> Bool {
+    for i, n in c.features { if n > 0 && i != BLOCK_SHAPE && i != PARTICLE { return true } }
+    false
+}
+vow show_code(c: JavaCode) -> Json {
+    var features: List<Member> = []
+    for i, n in c.features { if n > 0 { features.push(kv(FEATURES[i], int(n))) } }
+    var examples: List<Member> = []
+    for i, k in c.examples.keys { examples.push(kv(k, strs(c.examples.values[i]))) }
+    JObject([kv("classes", int(c.classes)), kv("features", JObject(features)), kv("events", strs(c.events)), kv("examples", made(examples))])
+}

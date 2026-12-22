@@ -1,0 +1,8 @@
+// Vow Launcher: Minecraft with Fabric, written in Vow.
+// vow --window build launcher/main.vow -o VowLauncher.exe
+import "app.vow"
+
+vow main() uses Window, Thread, File, Env, Process, Network, Clock {
+    let data = env("APPDATA").unwrap_or(".").replace_all("\\", "/")
+    run_launcher("{data}/VowLauncher", "{data}/.minecraft", live_hosts(), live_services())
+}

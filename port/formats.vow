@@ -1,0 +1,612 @@
+// Recipes, loot tables, advancements, predicates and models from Minecraft
+// 1.21.1's formats to 26.3's. Port of Horizon's horizon-port-pack/src/carry.rs.
+import "value.vow"
+
+// ---- blockstates ----
+
+record Shape { properties: String, block: String }
+/// Vanilla blocks by the properties their blockstates have.
+const TEMPLATES: List<Shape> = [
+    Shape { properties: "", block: "minecraft:stone" },
+    Shape { properties: "axis", block: "minecraft:oak_log" },
+    Shape { properties: "type,waterlogged", block: "minecraft:oak_slab" },
+    Shape { properties: "facing,half,shape,waterlogged", block: "minecraft:oak_stairs" },
+    Shape { properties: "facing,half,hinge,open,powered", block: "minecraft:oak_door" },
+    Shape { properties: "facing,half,open,powered,waterlogged", block: "minecraft:oak_trapdoor" },
+    Shape { properties: "east,north,south,waterlogged,west", block: "minecraft:oak_fence" },
+    Shape { properties: "east,north,south,waterlogged,west", block: "minecraft:glass_pane" },
+    Shape { properties: "east,north,south,up,waterlogged,west", block: "minecraft:cobblestone_wall" },
+    Shape { properties: "facing,in_wall,open,powered", block: "minecraft:oak_fence_gate" },
+    Shape { properties: "face,facing,powered", block: "minecraft:oak_button" },
+    Shape { properties: "powered", block: "minecraft:oak_pressure_plate" },
+    Shape { properties: "facing", block: "minecraft:carved_pumpkin" },
+    Shape { properties: "facing,lit", block: "minecraft:furnace" },
+    Shape { properties: "lit", block: "minecraft:redstone_lamp" },
+    Shape { properties: "waterlogged", block: "minecraft:iron_chain" },
+    Shape { properties: "age", block: "minecraft:wheat" },
+    Shape { properties: "distance,persistent,waterlogged", block: "minecraft:oak_leaves" },
+    Shape { properties: "stage", block: "minecraft:oak_sapling" },
+]
+/// The conditions of a multipart entry, with those inside OR and AND.
+vow part_conditions(part: Json) -> List<Json> {
+    let when_ = part.at("when")
+    var out = [when_.clone()]
+    for k in ["OR", "AND"] { for c in when_.at(k).items() { out.push(c.clone()) } }
+    out
+}
+vow properties(blockstate: Json) -> List<String> {
+    var out: List<String> = []
+    for key in blockstate.at("variants").names() {
+        for pair in key.split(",") { if pair != "" { add_word(edit out, pair.split("=")[0]) } }
+    }
+    for part in blockstate.at("multipart").items() {
+        for c in part_conditions(part) { for k in c.names() { if k != "OR" && k != "AND" { add_word(edit out, k) } } }
+    }
+    out.sort()
+    out
+}
+vow add_word(xs: edit List<String>, x: String) { if !xs.contains(x) { xs.push(x.clone()) } }
+/// The values a blockstate file tests a property for.
+vow property_values(blockstate: Json, name: String) -> List<String> {
+    var out: List<String> = []
+    for key in blockstate.at("variants").names() {
+        for pair in key.split(",") { when cut(pair, "=") { Some(h) => { if h.a == name { out.push(h.b.clone()) } }, None => {} } }
+    }
+    for part in blockstate.at("multipart").items() {
+        for c in part_conditions(part) {
+            let v = c.at(name)
+            if is_text(v) {
+                var w = v.word()
+                while w.starts_with("!") { w = w.slice(1, w.len()) }
+                for x in w.split("|") { out.push(x.clone()) }
+            }
+        }
+    }
+    out
+}
+/// The vanilla block with these properties and the fewest others; the name
+/// breaks ties.
+vow template(name: String, have: List<String>) -> String {
+    var best = ""
+    var score = 1000
+    for t in TEMPLATES {
+        let ps = t.properties.split(",").filter(|p| p != "")
+        if !have.all(|p| ps.contains(p)) { continue }
+        let s = (ps.len() - have.len()) * 2 + if name.ending("_{last_part(t.block, "_")}") { 0 } else { 1 }
+        if s < score {
+            score = s
+            best = t.block.clone()
+        }
+    }
+    best
+}
+vow block_template(name: String, blockstate: Json) -> String {
+    let t = template(name, properties(blockstate))
+    if t == "minecraft:cobblestone_wall" {
+        // A wall's sides are low or tall; a vine's are true or false.
+        for side in ["north", "east", "south", "west"] {
+            for v in property_values(blockstate, side) { if v == "true" || v == "false" { return "minecraft:vine" } }
+        }
+    }
+    t
+}
+
+// ---- ids ----
+
+/// The only id vanilla renamed after 1.21.1 that data files name.
+vow renamed_ids(v: edit Json) -> Bool {
+    if is_word(v, "minecraft:chain") {
+        v = str("minecraft:iron_chain")
+        return true
+    }
+    change_all(edit v, edit |x| renamed_ids(edit x))
+}
+vow renamed_assets(v: edit Json) -> Bool {
+    if is_text(v) {
+        let p = bare(v.word())
+        if p != "block/chain" && p != "item/chain" { return false }
+        v = str("minecraft:{p.replace_all("/chain", "/iron_chain")}")
+        return true
+    }
+    var changed = false
+    if is_object(v) {
+        if bare(v.word_at("parent")) == "block/template_farmland" {
+            put(edit v, "parent", str("minecraft:block/template_cube_bottom_top_indented"))
+            change(edit v, "textures", edit |t| {
+                let dirt = t.at("dirt")
+                if t.has("dirt") {
+                    if !t.has("side") { put(edit t, "side", dirt.clone()) }
+                    if !t.has("bottom") { put(edit t, "bottom", dirt.clone()) }
+                }
+                false
+            })
+            changed = true
+        }
+        if v.has("model") {
+            let lock = v.word_at("uvlock")
+            if lock == "true" || lock == "false" {
+                put(edit v, "uvlock", JBool(lock == "true"))
+                changed = true
+            }
+            for k in ["x", "y", "weight"] {
+                let w = v.at(k)
+                if is_text(w) {
+                    when parse_int(without(w.word(), "+")) {
+                        Some(n) => {
+                            put(edit v, k, int(n))
+                            changed = true
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    if change_all(edit v, edit |x| renamed_assets(edit x)) { changed = true }
+    changed
+}
+
+// ---- recipes ----
+
+/// An ingredient in 26.3's form, or `None` if it has none.
+vow ingredient(v: Json) -> Option<Json> {
+    if is_text(v) { return Some(v.clone()) }
+    if is_object(v) {
+        if v.size() != 1 { return None }
+        if is_text(v.at("item")) { return Some(v.at("item")) }
+        if is_text(v.at("tag")) { return Some(str("#{v.word_at("tag")}")) }
+        return None
+    }
+    if !is_list(v) { return None }
+    var ids: List<Json> = []
+    for x in v.items() {
+        if is_text(x) && !x.word().starts_with("#") {
+            ids.push(x.clone())
+        } else if is_object(x) && x.size() == 1 && x.has("item") {
+            ids.push(x.at("item"))
+        } else {
+            return None
+        }
+    }
+    if ids.len() == 1 { Some(ids[0].clone()) } else { Some(JList(ids)) }
+}
+vow use_ingredient(v: edit Json, ok: edit Bool) {
+    when take ingredient(v) { Some(x) => { v = x }, None => { ok = false } }
+}
+/// A vanilla recipe in 26.3's form; false, and unchanged, if it has none.
+vow upgrade_recipe(recipe: edit Json) -> Bool {
+    if !recipe.word_at("type").starts_with("minecraft:") || recipe.has("neoforge:conditions") { return false }
+    var out = recipe.clone()
+    var ok = true
+    change(edit out, "key", edit |k| {
+        if is_object(k) { change_all(edit k, edit |v| {
+            use_ingredient(edit v, edit ok)
+            true
+        }) }
+        true
+    })
+    change(edit out, "ingredients", edit |k| {
+        if is_list(k) { change_all(edit k, edit |v| {
+            use_ingredient(edit v, edit ok)
+            true
+        }) }
+        true
+    })
+    for f in ["ingredient", "base", "addition", "template"] {
+        change(edit out, f, edit |v| {
+            use_ingredient(edit v, edit ok)
+            true
+        })
+    }
+    if ok { recipe = out }
+    ok
+}
+/// A result that names its item as `item`, as before 1.20.5.
+vow old_result(recipe: Json) -> Bool { recipe.at("result").has("item") && !recipe.at("result").has("id") }
+vow recipe_results(recipe: Json) -> List<String> {
+    var out: List<String> = []
+    for key in ["result", "output", "results", "outputs"] {
+        let v = recipe.at(key)
+        for x in if is_list(v) { v.items() } else { [v.clone()] } {
+            if is_text(x) { out.push(x.word()) } else if is_text(x.at("id")) { out.push(x.word_at("id")) } else if is_text(x.at("item")) { out.push(x.word_at("item")) }
+        }
+    }
+    out
+}
+vow ingredient_items(v: Json, out: edit List<String>) {
+    if is_text(v) {
+        if !v.word().starts_with("#") { out.push(v.word()) }
+    } else if is_list(v) {
+        for x in v.items() { ingredient_items(x, edit out) }
+    } else if is_text(v.at("item")) {
+        out.push(v.word_at("item"))
+    }
+}
+vow recipe_items(recipe: Json) -> List<String> {
+    var out = recipe_results(recipe)
+    for key in ["ingredient", "ingredients", "base", "addition", "template"] { ingredient_items(recipe.at(key), edit out) }
+    let key = recipe.at("key")
+    for k in key.names() { ingredient_items(key.at(k), edit out) }
+    out
+}
+/// The tags a recipe's ingredients name.
+vow tags_used(v: Json, out: edit List<String>) {
+    when v {
+        JString(s) => { if s.starts_with("#") { add_word(edit out, s.slice(1, s.len())) } }
+        JList(xs) => { for x in xs { tags_used(x, edit out) } }
+        JObject(ms) => { for m in ms {
+            if m.name == "tag" && is_text(m.value) { add_word(edit out, m.value.word()) } else if m.name != "result" { tags_used(m.value, edit out) }
+        } }
+        _ => {}
+    }
+}
+
+// ---- loot tables and conditions ----
+
+const LOOT_CONDITIONS: List<String> = ["all_of", "any_of", "damage_source_properties", "enchantment_active_check", "entity_properties", "entity_scores", "environment_attribute_check", "float_value_check", "int_value_check", "inverted", "killed_by_player", "location_check", "match_block", "match_tool", "random_chance", "random_chance_with_enchanted_bonus", "survives_explosion", "table_bonus", "time_check", "weather_check", "block_state_property", "value_check", "reference"]
+
+/// `{ "<key>": kind }` as `{ "type": kind }`.
+vow rename_kind(v: edit Json, key: String) {
+    if !is_object(v) || v.has("type") { return }
+    when take pull(edit v, key) { Some(k) => put(edit v, "type", k), None => {} }
+}
+/// Several conditions as one.
+vow one_condition(list: Json) -> Json {
+    if list.size() == 1 { list.items()[0].clone() } else { JObject([kv("terms", list.clone()), field("type", "minecraft:all_of")]) }
+}
+vow upgrade_loot(v: edit Json) {
+    if is_list(v) {
+        change_all(edit v, edit |x| {
+            upgrade_loot(edit x)
+            false
+        })
+        return
+    }
+    if !is_object(v) { return }
+    if v.word_at("type") == "minecraft:loot_table" && v.word_at("value") == "minecraft:empty" {
+        pull(edit v, "value")
+        put(edit v, "type", str("minecraft:empty"))
+    }
+    if is_list(v.at("pools")) {
+        change(edit v, "pools", edit |pools| change_all(edit pools, edit |pool| {
+            for key in ["rolls", "bonus_rolls"] { change(edit pool, key, edit |n| type_number(edit n)) }
+            false
+        }))
+    }
+    // Taken out even when they are not lists, as Horizon does.
+    when take pull(edit v, "conditions") {
+        Some(list) => {
+            if is_list(list) {
+                var l = list
+                change_all(edit l, edit |c| {
+                    upgrade_condition(edit c)
+                    false
+                })
+                put(edit v, "condition", one_condition(l))
+            }
+        }
+        None => {}
+    }
+    when take pull(edit v, "functions") {
+        Some(list) => {
+            if is_list(list) {
+                var l = list
+                change_all(edit l, edit |f| {
+                    upgrade_function(edit f)
+                    false
+                })
+                put(edit v, "modifier", l)
+            }
+        }
+        None => {}
+    }
+    when edit v {
+        JObject(ms) => { for m in edit ms { if m.name != "condition" && m.name != "modifier" { upgrade_loot(edit m.value) } } }
+        _ => {}
+    }
+}
+vow upgrade_function(f: edit Json) {
+    rename_kind(edit f, "function")
+    let kind = bare(f.word_at("type"))
+    if kind == "reference" && !f.has("conditions") && is_text(f.at("name")) {
+        f = f.at("name")
+        return
+    }
+    if kind == "sequence" {
+        when take pull(edit f, "functions") {
+            Some(list) => {
+                if is_list(list) {
+                    var steps = list
+                    change_all(edit steps, edit |s| {
+                        upgrade_function(edit s)
+                        false
+                    })
+                    upgrade_loot(edit f)
+                    put(edit f, "functions", steps)
+                    return
+                }
+            }
+            None => {}
+        }
+    }
+    type_function_numbers(edit f, kind)
+    upgrade_loot(edit f)
+}
+/// `{ min, max }` without a type is a uniform number.
+vow type_number(v: edit Json) -> Bool {
+    if !is_object(v) { return false }
+    if !v.has("type") && v.has("min") && v.has("max") { put(edit v, "type", str("minecraft:uniform")) }
+    let kind = bare(v.word_at("type"))
+    let inner = if kind == "uniform" { ["min", "max"] } else if kind == "binomial" { ["n", "p"] } else { [] }
+    for k in inner { change(edit v, k, edit |n| type_number(edit n)) }
+    false
+}
+vow type_function_numbers(f: edit Json, kind: String) {
+    if kind == "set_stew_effect" || kind == "set_attributes" {
+        let list = if kind == "set_stew_effect" { "effects" } else { "modifiers" }
+        let key = if kind == "set_stew_effect" { "duration" } else { "amount" }
+        if is_list(f.at(list)) { change(edit f, list, edit |xs| change_all(edit xs, edit |x| change(edit x, key, edit |n| type_number(edit n)))) }
+    } else if kind == "set_enchantments" {
+        if is_object(f.at("enchantments")) { change(edit f, "enchantments", edit |xs| change_all(edit xs, edit |n| type_number(edit n))) }
+    } else if kind == "limit_count" {
+        change(edit f, "limit", edit |l| {
+            for k in ["min", "max"] { change(edit l, k, edit |n| type_number(edit n)) }
+            false
+        })
+    } else {
+        let key = when kind {
+            "set_count" => "count"
+            "enchanted_count_increase" => "count"
+            "set_damage" => "damage"
+            "enchant_with_levels" => "levels"
+            "set_ominous_bottle_amplifier" => "amplifier"
+            _ => ""
+        }
+        change(edit f, key, edit |n| type_number(edit n))
+    }
+}
+vow upgrade_predicate(v: edit Json) {
+    if is_list(v) {
+        change_all(edit v, edit |c| {
+            upgrade_condition(edit c)
+            false
+        })
+        v = one_condition(v)
+    } else {
+        upgrade_condition(edit v)
+    }
+}
+vow upgrade_condition(c: edit Json) {
+    rename_kind(edit c, "condition")
+    let t = c.at("type")
+    if is_text(t) && !t.word().contains(":") { put(edit c, "type", str("minecraft:{t.word()}")) }
+    if c.word_at("type") == "minecraft:reference" && is_text(c.at("name")) {
+        c = c.at("name")
+        return
+    }
+    if c.word_at("type") == "minecraft:block_state_property" {
+        put(edit c, "type", str("minecraft:match_block"))
+        when take pull(edit c, "block") { Some(b) => put(edit c, "blocks", b), None => {} }
+        when take pull(edit c, "properties") { Some(p) => put(edit c, "state", p), None => {} }
+    }
+    change(edit c, "term", edit |x| {
+        upgrade_condition(edit x)
+        false
+    })
+    if is_list(c.at("terms")) {
+        change(edit c, "terms", edit |xs| change_all(edit xs, edit |x| {
+            upgrade_condition(edit x)
+            false
+        }))
+    }
+    if c.word_at("type") == "minecraft:match_tool" {
+        let named = named_tool(c.at("predicate"))
+        if named != "" { c = str(named) }
+    }
+    let kind = c.word_at("type")
+    if kind == "minecraft:entity_properties" {
+        change(edit c, "predicate", edit |p| {
+            upgrade_entity_predicate(edit p)
+            false
+        })
+    } else if kind == "minecraft:damage_source_properties" {
+        change(edit c, "predicate", edit |p| {
+            for k in ["direct_entity", "source_entity"] {
+                change(edit p, k, edit |e| {
+                    upgrade_entity_predicate(edit e)
+                    false
+                })
+            }
+            false
+        })
+    }
+}
+/// 26.3's named conditions for silk touch alone and for shears alone.
+vow named_tool(p: Json) -> String {
+    if p.size() != 1 { return "" }
+    if p.has("items") {
+        let items = p.at("items")
+        if is_word(items, "minecraft:shears") || items == JList([str("minecraft:shears")]) { return "minecraft:tool/can_shear" }
+    }
+    if p.has("predicates") {
+        let ps = p.at("predicates")
+        let list = ps.at("minecraft:enchantments")
+        if !is_list(list) || list.size() != 1 || ps.size() != 1 { return "" }
+        let e = list.items()[0].clone()
+        let levels = e.at("levels")
+        let low = whole_number(levels.at("min")).unwrap_or(1)
+        if is_word(e.at("enchantments"), "minecraft:silk_touch") && low <= 1 && !levels.has("max") { return "minecraft:tool/can_silk_touch" }
+    }
+    ""
+}
+
+const ENTITY_FIELDS: List<String> = ["distance", "movement", "location", "stepping_on", "movement_affected_by", "effects", "nbt", "flags", "equipment", "periodic_tick", "team", "slots", "components", "predicates", "type_specific"]
+const VARIANT_KINDS: List<String> = ["axolotl", "cat", "chicken", "cow", "fox", "frog", "horse", "llama", "mooshroom", "painting", "parrot", "pig", "rabbit", "wolf"]
+
+vow upgrade_entity_predicate(p: edit Json) {
+    if !is_object(p) { return }
+    when take pull(edit p, "type") { Some(t) => put(edit p, "minecraft:entity_type", t), None => {} }
+    for f in ["vehicle", "passenger", "targeted_entity"] {
+        when take pull(edit p, f) {
+            Some(x) => {
+                var inner = x
+                upgrade_entity_predicate(edit inner)
+                put(edit p, "minecraft:{f}", inner)
+            }
+            None => {}
+        }
+    }
+    for f in ENTITY_FIELDS { when take pull(edit p, f) { Some(x) => put(edit p, "minecraft:{f}", x), None => {} } }
+    var special = pull(edit p, "minecraft:type_specific").unwrap_or(Null)
+    if !is_object(special) { return }
+    let named = pull(edit special, "type").unwrap_or(Null)
+    var kind = if is_text(named) { named.word() } else { "any" }
+    while kind.starts_with("minecraft:") { kind = bare(kind) }
+    if kind == "slime" { kind = "cube_mob" }
+    let variant = VARIANT_KINDS.contains(kind)
+    let key = if variant { "variant" } else if kind == "sheep" { "color" } else { "" }
+    if key != "" {
+        when take pull(edit special, key) {
+            Some(x) => {
+                if !p.has("minecraft:components") { put(edit p, "minecraft:components", JObject([])) }
+                let name = "minecraft:{kind}/{key}"
+                change(edit p, "minecraft:components", edit |c| {
+                    if is_object(c) { put(edit c, name, x.clone()) }
+                    false
+                })
+            }
+            None => {}
+        }
+    }
+    for f in ["looking_at", "entity_struck"] {
+        change(edit special, f, edit |e| {
+            upgrade_entity_predicate(edit e)
+            false
+        })
+    }
+    if special.size() > 0 || !(kind == "any" || variant) { put(edit p, "minecraft:type_specific/{kind}", special) }
+}
+
+// ---- advancements ----
+
+const CONTEXT_FIELDS: List<String> = ["player", "entity", "source", "lightning", "bystander", "zombie", "villager", "parent", "partner", "child", "projectile", "cause"]
+
+vow upgrade_advancement(v: edit Json) -> Bool {
+    let before = v.clone()
+    renamed_ids(edit v)
+    if is_object(v.at("criteria")) {
+        change(edit v, "criteria", edit |all| change_all(edit all, edit |c| {
+            let enter = bare(c.word_at("trigger")) == "enter_block"
+            change(edit c, "conditions", edit |o| {
+                if !is_object(o) { return false }
+                if enter && !o.has("blocks") { when take pull(edit o, "block") { Some(b) => put(edit o, "blocks", b), None => {} } }
+                context_fields(edit o)
+                false
+            })
+        }))
+    }
+    v != before
+}
+vow context_fields(o: edit Json) {
+    when edit o {
+        JObject(ms) => { for m in edit ms {
+            if m.name == "victims" && is_list(m.value) {
+                change_all(edit m.value, edit |x| {
+                    context_predicate(edit x)
+                    false
+                })
+            } else if CONTEXT_FIELDS.contains(m.name) || (is_list(m.value) && m.value.size() > 0 && m.value.items().all(|c| c.has("condition"))) {
+                context_predicate(edit m.value)
+            }
+        } }
+        _ => {}
+    }
+}
+vow context_predicate(p: edit Json) {
+    if is_list(p) {
+        upgrade_predicate(edit p)
+    } else if p.has("condition") {
+        upgrade_condition(edit p)
+    } else if is_object(p) && !p.has("predicate") && !p.has("term") && !p.has("terms") && !(is_text(p.at("type")) && LOOT_CONDITIONS.contains(bare(p.word_at("type")))) {
+        var e = replace(edit p, Null)
+        upgrade_entity_predicate(edit e)
+        p = JObject([field("entity", "this"), kv("predicate", e), field("type", "minecraft:entity_properties")])
+    }
+}
+/// A component or item predicate that only the mod's Java knows.
+vow mod_item_predicate(v: Json) -> String {
+    when v {
+        JObject(ms) => {
+            for key in ["components", "predicates"] {
+                for k in v.at(key).names() { if k.contains(":") && !k.starts_with("minecraft:") { return k.clone() } }
+            }
+            for m in ms {
+                let k = mod_item_predicate(m.value)
+                if k != "" { return k }
+            }
+        }
+        JList(xs) => { for x in xs {
+            let k = mod_item_predicate(x)
+            if k != "" { return k }
+        } }
+        _ => {}
+    }
+    ""
+}
+
+// ---- damage types ----
+
+/// Sets a damage type's values that a mod added in Java to vanilla's default.
+vow java_damage_values(v: edit Json) -> List<String> {
+    var out: List<String> = []
+    for f in ["death_message_type", "effects"] {
+        let known = if f == "effects" { ["hurt", "thorns", "drowning", "burning", "poking", "freezing"] } else { ["default", "fall_variants", "intentional_game_design"] }
+        let x = v.at(f)
+        if is_text(x) && !known.contains(x.word()) {
+            out.push("{f} {x.word()}")
+            put(edit v, f, str(known[0]))
+        }
+    }
+    out
+}
+
+// ---- what files name ----
+
+vow is_custom_data(ms: List<Member>) -> Bool { ms.any(|m| (m.name == "function" || m.name == "type") && bare(m.value.word()) == "set_custom_data") }
+vow loot_items(v: Json, out: edit List<String>) {
+    when v {
+        JList(xs) => { for x in xs { loot_items(x, edit out) } }
+        JObject(ms) => {
+            if bare(v.word_at("type")) == "item" && is_text(v.at("name")) { out.push(v.word_at("name")) }
+            if (bare(v.word_at("type")) == "set_item" || bare(v.word_at("function")) == "set_item") && is_text(v.at("item")) { out.push(v.word_at("item")) }
+            let items = v.at("items")
+            if is_text(items) { out.push(items.word()) }
+            for x in items.items() { if is_text(x) { out.push(x.word()) } }
+            let data = is_custom_data(ms)
+            for m in ms { if bare(m.name) != "custom_data" && !(data && m.name == "tag") { loot_items(m.value, edit out) } }
+        }
+        _ => {}
+    }
+}
+/// Whether it names a data component of the mod's own.
+vow own_components(v: Json, owned: List<String>) -> Bool {
+    when v {
+        JList(xs) => { for x in xs { if own_components(x, owned) { return true } } }
+        JObject(ms) => {
+            let data = is_custom_data(ms)
+            for m in ms {
+                if bare(m.name) == "custom_data" || (data && m.name == "tag") { continue }
+                if bare(m.name) == "components" {
+                    for id in m.value.names() {
+                        var k = id.clone()
+                        while k.starts_with("!") { k = k.slice(1, k.len()) }
+                        if k.contains(":") && owned.contains(space_of(k)) { return true }
+                    }
+                }
+                if own_components(m.value, owned) { return true }
+            }
+        }
+        _ => {}
+    }
+    false
+}

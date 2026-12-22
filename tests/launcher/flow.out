@@ -1,0 +1,97 @@
+-- versions
+1.20.4 >=1.20 <1.21 true
+1.21 >=1.20 <1.21 false
+1.20.4 ~1.20.1 true
+1.21 ~1.20.1 false
+2.3 ^2.0 true
+3.0 ^2.0 false
+1.20.6 1.20.x true
+1.21 1.20.x false
+1.0.0-beta.2 >=1.0.0 false
+1.0.0-beta.2 >=1.0.0- true
+1.0.0-beta.10 >1.0.0-beta.2 true
+1.0+build 1.0.0 true
+abc * true
+abc 1.0 false
+26.4.1 >=26.4 true
+1.5 =1.5 true
+a%20b%26c%3D%C3%A9%2F~ true false false false false
+-- sign-in
+ok: https://www.microsoft.com/link?otc=ABCD-1234: TestPlayer owns=true http://127.0.0.1:PORT/skin.png
+cancel: https://www.microsoft.com/link?otc=ABCD-1234: 
+declined: https://www.microsoft.com/link?otc=ABCD-1234: The sign-in was declined.
+badclient: no code: Microsoft did not accept the client ID (unauthorized_client). The app registration has to allow personal Microsoft accounts.
+noxbox: https://www.microsoft.com/link?otc=ABCD-1234: This Microsoft account has no Xbox profile yet. Make one at xbox.com, then try again.
+child: https://www.microsoft.com/link?otc=ABCD-1234: This is a child account. An adult has to add it to a Microsoft family first.
+unapproved: https://www.microsoft.com/link?otc=ABCD-1234: Mojang has not approved this launcher yet, so nobody can sign in with it. Its owner can ask at aka.ms/mce-reviewappid.
+notowner: https://www.microsoft.com/link?otc=ABCD-1234: This account does not own Minecraft: Java Edition.
+noprofile: https://www.microsoft.com/link?otc=ABCD-1234: This account owns Minecraft but has no player name yet. Choose one at minecraft.net, then try again.
+servererror: https://www.microsoft.com/link?otc=ABCD-1234: Could not check whether this account owns Minecraft (500). Try again.
+Ok(())
+secrets in the file: false
+same after loading: true
+-- renewing
+fresh kept: true
+six hours early: true true
+odd pages: https://www.microsoft.com/link https://example.com
+old renewed: true
+Your sign-in has ended. Sign in again on the Account page.
+This account does not own Minecraft: Java Edition.
+offline: TestPlayer
+offline, never owned: Could not reach the sign-in service. Check your connection and try again.
+-- install
+Instance { name: "Fabric 26.4.1 (2)", folder: "Fabric 26.4.1 (2)", game: "26.4.1", loader: "0.20.1" }
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Downloading Minecraft 26.4.1"] failed: Stopped. What was downloaded is kept.
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Downloading Minecraft 26.4.1", "Starting"] true exit 0
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Downloading Minecraft 26.4.1", "Starting"] false exit 0
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Downloading Minecraft 26.4.1", "Starting"] false exit 0
+-Xmx3G
+-Dnatives=ROOT/natives/26.4.1
+-cp
+ROOT/libraries/org/ow2/asm/asm/9/asm-9.jar;ROOT/libraries/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar;ROOT/libraries/x/a/1/a-1.jar;ROOT/versions/26.4.1.jar
+-DFabricMcEmu= net.minecraft.client.main.Main 
+-Dlog=ROOT/assets/log_configs/log.xml
+net.fabricmc.loader.impl.launch.knot.KnotClient
+--username
+TestPlayer
+--uuid
+0123456789abcdef0123456789abcdef
+--accessToken
+mc-token
+--gameDir
+ROOT/instances/Fabric 26.4.1 (2)
+--xuid
+
+
+natives ["glfw.dll", "plain.dll"]
+Ok(())
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Checking every file", "Starting"] true exit 0
+repaired: true
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Downloading Minecraft 26.4.1"] failed: 127.0.0.1:PORT sent a damaged file. Try again.
+kept a damaged download: false
+["Checking your account", "Reading what Minecraft evil needs"] failed: Mojang listed a library with an odd name.
+-- mods
+[Hit { id: "AAA", title: "Sodium", about: "The fastest and most compatible rendering optimization mod for Minecraft.", author: "someone", downloads: 1234567, color: 4170603, icon: "" }, Hit { id: "LLL", title: "Library", about: "Common hooks that other mods use.", author: "someone", downloads: 1234567, color: 11569743, icon: "" }, Hit { id: "CCC", title: "Énergie", about: "A longer description that keeps going well past the end of the row so that it has to be cut off somewhere sensible, and then some more.", author: "someone", downloads: 1234567, color: 8015792, icon: "" }, Hit { id: "X0", title: "Mod number 0", about: "Another mod.", author: "someone", downloads: 1234567, color: 3364215, icon: "" }, Hit { id: "X1", title: "Mod number 1", about: "Another mod.", author: "someone", downloads: 1234567, color: 3368215, icon: "" }, Hit { id: "X2", title: "Mod number 2", about: "Another mod.", author: "someone", downloads: 1234567, color: 3372215, icon: "" }, Hit { id: "X3", title: "Mod number 3", about: "Another mod.", author: "someone", downloads: 1234567, color: 3376215, icon: "" }, Hit { id: "X4", title: "Mod number 4", about: "Another mod.", author: "someone", downloads: 1234567, color: 3380215, icon: "" }, Hit { id: "X5", title: "Mod number 5", about: "Another mod.", author: "someone", downloads: 1234567, color: 3384215, icon: "" }, Hit { id: "X6", title: "Mod number 6", about: "Another mod.", author: "someone", downloads: 1234567, color: 3388215, icon: "" }, Hit { id: "X7", title: "Mod number 7", about: "Another mod.", author: "someone", downloads: 1234567, color: 3392215, icon: "" }, Hit { id: "X8", title: "Mod number 8", about: "Another mod.", author: "someone", downloads: 1234567, color: 3396215, icon: "" }, Hit { id: "X9", title: "Mod number 9", about: "Another mod.", author: "someone", downloads: 1234567, color: 3400215, icon: "" }, Hit { id: "X10", title: "Mod number 10", about: "Another mod.", author: "someone", downloads: 1234567, color: 3404215, icon: "" }, Hit { id: "X11", title: "Mod number 11", about: "Another mod.", author: "someone", downloads: 1234567, color: 3408215, icon: "" }]
+Ok(["sodium-0.9.jar", "lib-1.jar"])
+Err("Modrinth lists a file with an odd name.")
+Err("A mod this one needs has no version for Minecraft 26.4.1.")
+["lib-1.jar", "sodium-0.9.jar"]
+Mod { file: "lib-1.jar", id: "lib", name: "Library", version: "1.2.0", enabled: true, needs: [], breaks: [Need { id: "sodium", versions: ["<0.5"] }], gives: [Need { id: "oldlib", versions: ["1.2.0"] }], note: "", icon: "" }
+Mod { file: "sodium-0.9.jar", id: "sodium", name: "Sodium Two", version: "0.9.0+mc26.4.1", enabled: true, needs: [Need { id: "minecraft", versions: ["26.4", "26.4.x"] }, Need { id: "fabricloader", versions: [">=0.16"] }, Need { id: "java", versions: [">=21"] }, Need { id: "lib", versions: [">=1.0"] }, Need { id: "inner", versions: ["^3.0"] }], breaks: [], gives: [Need { id: "inner", versions: ["3.1"] }], note: "", icon: "" }
+[]
+Ok(())
+Ok(())
+Sodium Two needs the mod "lib", which is not installed.
+["Checking your account", "Reading what Minecraft 26.4.1 needs", "Downloading Minecraft 26.4.1", "Starting"] true exit 0
+-- settings
+Ok(()) Settings { memory: 6, selected: 0, instances: [Instance { name: "Fabric 26.4.1 (2)", folder: "Fabric 26.4.1 (2)", game: "26.4.1", loader: "0.20.1" }] }
+-- mods from the Minecraft folder
+a.jar  for 26.4.1 false, for 1.21.11 true
+any.jar  for 26.4.1 true, for 1.21.11 true
+b.jar BIG for 26.4.1 false, for 1.21.11 true
+new.jar  for 26.4.1 true, for 1.21.11 false
+forge.jar  for 26.4.1 false, for 1.21.11 false
+best 1.21.11, with none ''
+Ok(3) then Ok(0)
+["a.jar", "any.jar", "b.jar"] and still ["a.jar", "any.jar", "b.jar", "forge.jar", "new.jar"]
+Err("cannot read TEMP/flow/nowhere/mods/gone.jar")

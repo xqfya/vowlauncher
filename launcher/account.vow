@@ -1,0 +1,188 @@
+// Signing in with a Microsoft account, by the device code flow: the player
+// types a code on Microsoft's own page, so this program never sees a password.
+
+record Services { microsoft: String, xbox: String, xsts: String, minecraft: String }
+
+record Account {
+    name: String
+    uuid: String
+    skin: String
+    owns: Bool
+    /// Renews the sign-in. Secret, like `token`.
+    refresh: String
+    token: String
+    /// When `token` ends, and when ownership was last checked.
+    expires: Int
+    checked: Int
+}
+record Code { code: String, page: String }
+
+/// The page with the code filled in, where Microsoft's page takes one.
+vow link(c: Code) -> String {
+    for i in 0..c.code.len() { if !is_alpha(c.code[i]) && !is_digit(c.code[i]) && c.code[i] != '-' { return c.page.clone() } }
+    if c.page == "https://www.microsoft.com/link" && c.code != "" { "{c.page}?otc={c.code}" } else { c.page.clone() }
+}
+/// Ends the browser's Microsoft session, so that another account can be picked.
+const LOGOUT: String = "https://login.live.com/logout.srf"
+
+const OFFLINE: String = "Could not reach the sign-in service. Check your connection and try again."
+
+vow url_encode(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() {
+        let c = s[i]
+        if is_alpha(c) || is_digit(c) || c == '-' || c == '.' || c == '~' {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push("0123456789ABCDEF"[(c >> 4) as Int])
+            out.push("0123456789ABCDEF"[(c & 15) as Int])
+        }
+    }
+    out
+}
+vow answer(r: Reply) -> Json { parse_json(r.body).unwrap_or_null() }
+vow unwrap_or_null(r: take Result<Json, String>) -> Json { when take r { Ok(j) => j, Err(_) => Null } }
+
+vow post_form(url: String, body: String) -> Reply uses Network {
+    request("POST", url, "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n", body)
+}
+vow post_json(url: String, body: Json) -> Reply uses Network {
+    request("POST", url, "Content-Type: application/json\r\nAccept: application/json\r\nx-xbl-contract-version: 1\r\n", show_json(body))
+}
+vow get_as(url: String, token: String) -> Reply uses Network {
+    request("GET", url, "Accept: application/json\r\nAuthorization: Bearer {token}\r\n", "")
+}
+
+/// Shows a code through `notes`, waits for the player to approve it, and gives
+/// the account. A value in `stop` ends the wait.
+vow sign_in(notes: Channel<Note>, stop: Channel<Int>, client: String, sv: Services) -> Result<Account, String> uses Network, Thread, Clock {
+    if client == "" { return Err("This build has no client ID, so nobody can sign in. See README.md.") }
+    let r = post_form("{sv.microsoft}/devicecode", "client_id={url_encode(client)}&scope=XboxLive.signin%20offline_access")
+    if r.status == 0 { return Err(OFFLINE) }
+    let j = answer(r)
+    if r.status != 200 || j.text_at("device_code") == "" {
+        // AADSTS70002: the registration does not allow signing in with a code.
+        if j.text_at("error_description").contains("AADSTS70002") { return Err("Microsoft will not give this launcher a code yet. Its owner has to set \"Allow public client flows\" to Yes in the app registration, under Authentication.") }
+        return Err("Microsoft did not accept the client ID ({j.text_at("error")}). The app registration has to allow personal Microsoft accounts.")
+    }
+    notes.send(ShowCode(Code { code: j.text_at("user_code"), page: j.text_at("verification_uri") }))
+    var pause = max(1, j.at("interval").number())
+    let end = now_unix() + max(60, j.at("expires_in").number())
+    let ask = "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id={url_encode(client)}&device_code={url_encode(j.text_at("device_code"))}"
+    while now_unix() < end {
+        for i in 0..pause * 10 {
+            sleep(100)
+            if is_some(stop.try_receive()) { return Err("") }
+        }
+        let t = post_form("{sv.microsoft}/token", ask)
+        let a = answer(t)
+        if t.status == 200 {
+            notes.send(Approved)
+            return session(a, sv)
+        }
+        when a.text_at("error") {
+            "authorization_pending" => {}
+            "slow_down" => pause += 5
+            "authorization_declined" => return Err("The sign-in was declined.")
+            "expired_token" => return Err("The code ran out. Try again for a new one.")
+            // No answer: the connection may come back before the code runs out.
+            "" => {}
+            e => return Err("Microsoft refused the sign-in ({e}).")
+        }
+    }
+    Err("The code ran out. Try again for a new one.")
+}
+
+/// Turns Microsoft's answer into a Minecraft session: Xbox, XSTS, Minecraft,
+/// then whether the account owns the game.
+vow session(ms: Json, sv: Services) -> Result<Account, String> uses Network, Clock {
+    let x = post_json(sv.xbox, object([
+        Member { name: "Properties", value: object([field("AuthMethod", "RPS"), field("SiteName", "user.auth.xboxlive.com"), field("RpsTicket", "d={ms.text_at("access_token")}")]) },
+        field("RelyingParty", "http://auth.xboxlive.com"),
+        field("TokenType", "JWT"),
+    ]))
+    if x.status == 0 { return Err(OFFLINE) }
+    let xj = answer(x)
+    if x.status != 200 { return Err("Xbox Live refused the sign-in ({x.status}).") }
+    let s = post_json(sv.xsts, object([
+        Member { name: "Properties", value: object([field("SandboxId", "RETAIL"), Member { name: "UserTokens", value: JList([JString(xj.text_at("Token"))]) }]) },
+        field("RelyingParty", "rp://api.minecraftservices.com/"),
+        field("TokenType", "JWT"),
+    ]))
+    if s.status == 0 { return Err(OFFLINE) }
+    let sj = answer(s)
+    if s.status != 200 {
+        return Err(when sj.text_at("XErr") {
+            "2148916233" => "This Microsoft account has no Xbox profile yet. Make one at xbox.com, then try again."
+            "2148916235" => "Xbox Live is not available in this account's country."
+            "2148916236" => "This account needs adult verification on the Xbox page first."
+            "2148916237" => "This account needs adult verification on the Xbox page first."
+            "2148916238" => "This is a child account. An adult has to add it to a Microsoft family first."
+            _ => "Xbox Live refused the sign-in ({s.status})."
+        })
+    }
+    let users = sj.at("DisplayClaims").at("xui").items()
+    if users.len() == 0 { return Err("Xbox Live sent an answer without a user.") }
+    let m = post_json("{sv.minecraft}/authentication/login_with_xbox", object([field("identityToken", "XBL3.0 x={users[0].text_at("uhs")};{sj.text_at("Token")}")]))
+    if m.status == 0 { return Err(OFFLINE) }
+    if m.status == 403 { return Err("Mojang has not approved this launcher yet, so nobody can sign in with it. Its owner can ask at aka.ms/mce-reviewappid.") }
+    if m.status == 429 { return Err("Too many sign-ins in a short time. Wait a few minutes and try again.") }
+    if m.status != 200 { return Err("Minecraft refused the sign-in ({m.status}).") }
+    let mj = answer(m)
+    var a = Account { name: "", uuid: "", skin: "", owns: false, refresh: ms.text_at("refresh_token"), token: mj.text_at("access_token"), expires: now_unix() + mj.at("expires_in").number(), checked: now_unix() }
+    let e = get_as("{sv.minecraft}/entitlements/mcstore", a.token)
+    if e.status != 200 { return Err("Could not check whether this account owns Minecraft ({e.status}). Try again.") }
+    if !answer(e).at("items").items().any(|i| i.text_at("name") == "game_minecraft" || i.text_at("name") == "product_minecraft") {
+        return Err("This account does not own Minecraft: Java Edition.")
+    }
+    let p = get_as("{sv.minecraft}/minecraft/profile", a.token)
+    if p.status == 404 { return Err("This account owns Minecraft but has no player name yet. Choose one at minecraft.net, then try again.") }
+    if p.status != 200 { return Err("Could not read the Minecraft profile ({p.status}). Try again.") }
+    let pj = answer(p)
+    a.name = pj.text_at("name")
+    a.uuid = pj.text_at("id")
+    if a.name == "" || a.uuid == "" { return Err("Minecraft sent a profile without a name. Try again.") }
+    a.owns = true
+    for skin in pj.at("skins").items() { if skin.text_at("state") == "ACTIVE" { a.skin = skin.text_at("url") } }
+    Ok(a)
+}
+
+/// The account, renewed if it needs it. Ownership is asked again once a day.
+/// Without a connection the last answer stands, so singleplayer still works.
+vow renew(a: Account, client: String, sv: Services) -> Result<Account, String> uses Network, Clock { renew_within(a, client, sv, 3600) }
+/// Renews if fewer than `left` seconds remain.
+vow renew_within(a: Account, client: String, sv: Services, left: Int) -> Result<Account, String> uses Network, Clock {
+    let now = now_unix()
+    if a.owns && a.expires - now > left && now - a.checked < 86400 && now >= a.checked { return Ok(a.clone()) }
+    let t = post_form("{sv.microsoft}/token", "grant_type=refresh_token&client_id={url_encode(client)}&scope=XboxLive.signin%20offline_access&refresh_token={url_encode(a.refresh)}")
+    if t.status == 0 && a.owns { return Ok(a.clone()) }
+    if t.status == 0 { return Err(OFFLINE) }
+    if t.status != 200 { return Err("Your sign-in has ended. Sign in again on the Account page.") }
+    session(answer(t), sv)
+}
+
+vow save_account(root: String, a: Account) -> Result<Unit, String> uses File, Env {
+    let j = object([
+        field("name", a.name), field("uuid", a.uuid), field("skin", a.skin),
+        field("refresh", a.refresh), field("token", a.token),
+        Member { name: "owns", value: JBool(a.owns) },
+        Member { name: "expires", value: JNumber("{a.expires}") },
+        Member { name: "checked", value: JNumber("{a.checked}") },
+    ])
+    var locked = ""
+    if !protect_into(show_json(j), edit locked) { return Err("Windows could not encrypt the sign-in, so it was not saved.") }
+    save_file("{root}/account.dat", locked)
+}
+vow load_account(root: String) -> Option<Account> uses File {
+    let locked = read_file("{root}/account.dat").text_or_empty()
+    var open = ""
+    if locked == "" || !unprotect_into(locked, edit open) { return None }
+    let j = parse_json(open).unwrap_or_null()
+    if j.text_at("uuid") == "" { return None }
+    Some(Account {
+        name: j.text_at("name"), uuid: j.text_at("uuid"), skin: j.text_at("skin"), refresh: j.text_at("refresh"), token: j.text_at("token"),
+        owns: j.at("owns").truth(), expires: j.at("expires").number(), checked: j.at("checked").number(),
+    })
+}
+vow text_or_empty(r: take Result<String, String>) -> String { when take r { Ok(s) => s, Err(_) => "" } }

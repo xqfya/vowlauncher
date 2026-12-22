@@ -1,0 +1,762 @@
+// Carries a jar's assets/ and data/ over into a folder mod for Horizon, never
+// its code. Port of Horizon's horizon-port-pack/src/carry.rs.
+import "worldgen.vow"
+import "modifiers.vow"
+import "jarinfo.vow"
+
+/// A jar in memory.
+record Jar { data: String, entries: List<ZipEntry> }
+vow open_jar(data: String) -> Result<Jar, String> { Ok(Jar { data: data.clone(), entries: zip_entries(data)? }) }
+vow file(j: Jar, name: String) -> Option<String> {
+    for e in j.entries { if e.name == name { return when take zip_read(j.data, e) { Ok(s) => Some(s), Err(_) => None } } }
+    None
+}
+
+record Report {
+    copied: Int
+    namespaces: List<String>
+    outside: List<String>
+    unreadable: Map<String, String>
+    recipes_upgraded: Int, loot_upgraded: Int, advancements_upgraded: Int, predicates_upgraded: Int
+    damage: Map<String, Int>
+    worldgen: Int
+    recipes_kept: List<String>
+    old_results: Int
+    recipes_unregistered: List<String>
+    loot_unregistered: List<String>
+    recipes_off: List<String>
+    definitions: Int
+    blocks: Map<String, String>
+    blocks_unknown: Map<String, String>
+    items: Int
+    types: Upgrade
+    machines: Int, machine_recipes: Int
+}
+/// The report, and the files by path: for the mod, and those left out.
+record Carried { report: Report, inside: Map<String, String>, outside: Map<String, String>, gone: Map<String, Bool> }
+
+vow texts(m: Map<String, String>) -> Json {
+    var ms: List<Member> = []
+    for i, k in m.keys { ms.push(field(k, m.values[i])) }
+    made(ms)
+}
+vow show_report(r: Report) -> Json {
+    var ms = [kv("copied", int(r.copied)), kv("namespaces", strs(r.namespaces)), kv("outside", strs(r.outside)), kv("unreadable", texts(r.unreadable)), kv("recipes_upgraded", int(r.recipes_upgraded)), kv("loot_tables_upgraded", int(r.loot_upgraded)), kv("advancements_upgraded", int(r.advancements_upgraded))]
+    if r.damage.len() > 0 { ms.push(kv("damage_types_defaulted", counts(r.damage))) }
+    ms.push(kv("predicates_upgraded", int(r.predicates_upgraded)))
+    ms.push(kv("loot_tables_added", int(0)))
+    ms.push(kv("worldgen", int(r.worldgen)))
+    ms.push(kv("recipes_kept", strs(r.recipes_kept)))
+    if r.old_results > 0 { ms.push(kv("recipes_old_result", int(r.old_results))) }
+    ms.push(kv("recipes_unregistered", strs(r.recipes_unregistered)))
+    ms.push(kv("loot_tables_unregistered", strs(r.loot_unregistered)))
+    ms.push(kv("recipes_off", strs(r.recipes_off)))
+    ms.push(kv("item_definitions_added", int(r.definitions)))
+    ms.push(kv("oracle", JBool(false)))
+    ms.push(kv("blocks", texts(r.blocks)))
+    ms.push(kv("differences", JObject([])))
+    ms.push(kv("blocks_unknown", texts(r.blocks_unknown)))
+    ms.push(kv("items", int(r.items)))
+    ms.push(kv("equipment", int(0)))
+    ms.push(kv("items_unknown", JObject([])))
+    ms.push(kv("convention_tags", int(0)))
+    ms.push(kv("worldgen_types", show_upgrade(r.types)))
+    ms.push(kv("convention_biome_tags", int(0)))
+    ms.push(kv("convention_item_tags", int(0)))
+    if r.machines > 0 { ms.push(kv("machines", int(r.machines))) }
+    if r.machine_recipes > 0 { ms.push(kv("machine_recipes", int(r.machine_recipes))) }
+    JObject(ms)
+}
+
+// ---- layouts ----
+
+const FOLDERS_1_20: List<String> = ["recipes", "loot_tables", "structures", "advancements", "predicates", "item_modifiers", "functions", "tags/blocks", "tags/items", "tags/entity_types", "tags/fluids", "tags/game_events", "tags/functions"]
+/// Whether most data files are in folders that 1.21 renamed.
+vow old_layout(files: List<String>) -> Bool {
+    var old = 0
+    var new = 0
+    for n in files {
+        let p = n.split("/")
+        if p.len() < 4 || p[0] != "data" || n.ending("/") { continue }
+        let f = if p[2] == "tags" && p.len() > 4 { "tags/{p[3]}" } else { p[2].clone() }
+        if FOLDERS_1_20.contains(f) { old += 1 }
+        if FOLDERS_1_20.contains("{f}s") { new += 1 }
+    }
+    old > new
+}
+/// `assets/<ns>/<rest>` or `data/<ns>/<rest>`.
+record Place { root: String, ns: String, rest: String }
+vow place_of(name: String) -> Option<Place> {
+    let a = cut(name, "/")?
+    let b = cut(a.b, "/")?
+    if (a.a != "assets" && a.a != "data") || b.b == "" || name.ending("/") { return None }
+    Some(Place { root: a.a.clone(), ns: b.a.clone(), rest: b.b.clone() })
+}
+vow shared_tag(p: Place) -> Bool { p.root == "data" && (p.ns == "minecraft" || p.ns == "c") && p.rest.starts_with("tags/") }
+vow shared_atlas(p: Place) -> Bool { p.root == "assets" && p.ns == "minecraft" && p.rest.starts_with("atlases/") && p.rest.ending(".json") }
+
+/// The namespaces besides its id that a mod's files belong to: those that its
+/// own files name.
+vow extra_namespaces(jar: Jar, id: String) -> List<String> {
+    var candidates: List<String> = []
+    for e in jar.entries {
+        when place_of(e.name) {
+            Some(p) => {
+                if p.ns != id && !(p.root == "data" && p.rest.starts_with("tags/")) && !["minecraft", "c", "horizon", "forge", "neoforge", "fabric"].contains(p.ns) { add_word(edit candidates, p.ns) }
+            }
+            None => {}
+        }
+    }
+    if candidates.len() == 0 { return [] }
+    candidates.sort()
+    var owners: List<String> = []
+    var files: List<String> = []
+    for e in jar.entries {
+        if !e.name.ending(".json") || e.size > 16 << 20 { continue }
+        when place_of(e.name) {
+            Some(p) => {
+                let owner = if shared_tag(p) { "" } else { p.ns.clone() }
+                if owner != "" && owner != id && !candidates.contains(owner) { continue }
+                when take zip_read(jar.data, e) {
+                    Ok(s) => {
+                        owners.push(owner)
+                        files.push(s)
+                    }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+    var owned = ["", id.clone()]
+    var claimed: List<String> = []
+    var more = true
+    while more {
+        more = false
+        for ns in candidates {
+            if claimed.contains(ns) { continue }
+            for i, s in files {
+                if owned.contains(owners[i]) && (s.contains("\"{ns}:") || s.contains("\"#{ns}:")) {
+                    more = true
+                    break
+                }
+            }
+            if more {
+                claimed.push(ns.clone())
+                owned.push(ns.clone())
+                break
+            }
+        }
+    }
+    claimed.sort()
+    claimed
+}
+
+/// A name as Rust shows it in quotes.
+vow quoted(s: String) -> String {
+    var out = "\""
+    for i in 0..s.len() {
+        if s[i] == '"' || s[i] == '\\' { out.push('\\') }
+        out.push(s[i])
+    }
+    out.push('"')
+    out
+}
+/// Why Horizon would refuse this path, or "".
+vow path_problem(name: String) -> String {
+    let bad = "{quoted(name)} is not a plain assets/ or data/ path"
+    let parts = name.split("/")
+    if (parts[0] != "assets" && parts[0] != "data") || parts.len() < 3 { return bad }
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        if p == "" || p[p.len() - 1] == '.' { return bad }
+        for k in 0..p.len() { if !id_byte(p[k], false) { return bad } }
+        let stem = p.split(".")[0].clone()
+        if ["con", "prn", "aux", "nul"].contains(stem) || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '1' && stem[3] <= '9') {
+            return "{quoted(name)}: no part of an entry name may be a Windows device name; rename it"
+        }
+        if p.len() > 255 { return "{quoted(name)}: no part of an entry name may be longer than 255 bytes; rename it" }
+    }
+    ""
+}
+vow is_program(name: String, s: String) -> Bool {
+    let last = last_part(name, "/")
+    let end = lower(last_part(last, "."))
+    if last.contains(".") && ["wasm", "exe", "dll", "so", "dylib", "class", "jar", "com", "bat", "cmd", "ps1"].contains(end) { return true }
+    if s.starts_with("MZ") || (s.starts_with("#!") && !s.starts_with("#![")) { return true }
+    let h = little(s, 0, 4)
+    [0x6d736100, 0x464c457f, 0xcefaedfe, 0xfeedface, 0xcffaedfe, 0xfeedfacf, 0xbebafeca, 0xcafebabe].contains(h)
+}
+/// Why Horizon would refuse a file, or "". Reads its JSON into `doc`, and
+/// `changed` says whether that has to be written back.
+vow file_problem(name: String, s: edit String, doc: edit Json, changed: edit Bool) -> String {
+    let path = path_problem(name)
+    if path != "" { return path }
+    if is_program(name, s) { return "{name}: unsupported executable file in a content mod" }
+    if !name.ending(".json") && !name.ending(".mcmeta") { return "" }
+    s = without_mark(s)
+    when take strict_json(s) {
+        Some(j) => { doc = j }
+        None => when take strict_json(without_comments(s)) {
+            Some(j) => {
+                doc = j
+                changed = true
+            }
+            None => { return "does not parse as JSON" }
+        }
+    }
+    if !name.starts_with("data/") { return "" }
+    if name.contains("/tags/") && !name.starts_with("data/minecraft/tags/") && !name.starts_with("data/c/tags/") && is_some(pull(edit doc, "replace")) { changed = true }
+    if name.contains("/neoforge/biome_modifier/") || name.contains("/forge/biome_modifier/") {
+        let why = inexact(doc)
+        if why != "" { return why }
+    }
+    if name.contains("/advancement/") {
+        let k = mod_item_predicate(doc.at("criteria"))
+        if k != "" { return "its criteria name {k}, an item component or predicate of the mod's Java" }
+    }
+    ""
+}
+
+/// The id of the folder mod, or "" if the mod's id cannot be one.
+vow folder_id(id: String) -> String {
+    if id.len() < 1 || id.len() > 64 { return "" }
+    for i in 0..id.len() { if !(id[i] >= 'a' && id[i] <= 'z') && !is_digit(id[i]) && id[i] != '_' && id[i] != '-' { return "" } }
+    id.replace_all("-", "_")
+}
+
+// ---- versions and the manifest ----
+
+vow version_part(s: String, numbers: Bool) -> Bool {
+    if s == "" { return false }
+    var digits = true
+    for i in 0..s.len() {
+        if !is_digit(s[i]) { digits = false }
+        if !is_digit(s[i]) && !(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= 'A' && s[i] <= 'Z') && s[i] != '-' { return false }
+    }
+    if digits && numbers { return s == "0" || s[0] != '0' }
+    true
+}
+/// Whether it reads as a version, with missing numbers as 0.
+vow good_version(v: String) -> Bool {
+    var end = 0
+    while end < v.len() && v[end] != '-' && v[end] != '+' { end += 1 }
+    let core = v.slice(0, end).split(".")
+    if core.len() > 3 { return false }
+    for n in core { if !all_digits(n) || (n.len() > 1 && n[0] == '0') || !fits_u64(n) { return false } }
+    var rest = v.slice(end, v.len())
+    when cut(rest, "+") {
+        Some(h) => {
+            for p in h.b.split(".") { if !version_part(p, false) { return false } }
+            rest = h.a.clone()
+        }
+        None => {}
+    }
+    if rest != "" { for p in rest.slice(1, rest.len()).split(".") { if !version_part(p, true) { return false } } }
+    true
+}
+vow manifest_version(v: String) -> String {
+    if good_version(v) { return v.clone() }
+    var end = 0
+    while end < v.len() && (is_digit(v[end]) || v[end] == '.') { end += 1 }
+    var core: List<String> = []
+    for n in v.slice(0, end).split(".") {
+        if n == "" || core.len() == 3 { continue }
+        var i = 0
+        while i < n.len() - 1 && n[i] == '0' { i += 1 }
+        core.push(n.slice(i, n.len()))
+    }
+    while core.len() < 3 { core.push("0") }
+    var out = core.join(".")
+    if !good_version(out) { out = "0.0.0" }
+    var build = ""
+    for i in 0..v.len() {
+        let c = v[i]
+        // One mark for each character, however many bytes it has.
+        if is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { build.push(c) } else if c >> 6 != 2 { build.push('-') }
+    }
+    if build == "" { out } else { "{out}+{build}" }
+}
+/// Text as Horizon's TOML writer puts it: with the quotes that need the
+/// fewest escapes.
+vow toml_quote(s: String) -> String {
+    var codes = false
+    let slash = s.contains("\\")
+    let line = s.contains("\n")
+    for i in 0..s.len() { if (s[i] < 32 && s[i] != '\n' && s[i] != '\t') || s[i] == 127 { codes = true } }
+    let quotes = longest_run(s, '"')
+    let singles = longest_run(s, '\'')
+    let easy = !codes && !slash
+    if easy && quotes == 0 && !line { return toml_basic(s, false) }
+    if !codes && singles == 0 && !line { return "'{s}'" }
+    if easy && quotes <= 2 { return toml_basic(s, true) }
+    if !codes && singles <= 2 { return "\'\'\'{if line { "\n" } else { "" }}{s}\'\'\'" }
+    toml_basic(s, line)
+}
+vow longest_run(s: String, c: U8) -> Int {
+    var best = 0
+    var run = 0
+    for i in 0..s.len() {
+        run = if s[i] == c { run + 1 } else { 0 }
+        best = max(best, run)
+    }
+    best
+}
+vow toml_basic(s: String, long: Bool) -> String {
+    let edge = if long { "\"\"\"" } else { "\"" }
+    var out = edge.clone()
+    if long && s.contains("\n") { out.push('\n') }
+    var run = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        run = if c == '"' { run + 1 } else { 0 }
+        if c == '"' && (!long || run > 2) {
+            out += "\\\""
+            run = 0
+        } else if c == '\\' {
+            out += "\\\\"
+        } else if c == '\n' && !long {
+            out += "\\n"
+        } else if c == '\t' {
+            out += "\\t"
+        } else if c == '\r' {
+            out += "\\r"
+        } else if c == 8 {
+            out += "\\b"
+        } else if c == 12 {
+            out += "\\f"
+        } else if (c < 32 && c != '\n') || c == 127 {
+            let hex = "0123456789ABCDEF"
+            out += "\\u00"
+            out.push(hex[(c >> 4) as Int])
+            out.push(hex[(c & 15) as Int])
+        } else {
+            out.push(c)
+        }
+    }
+    "{out}{edge}"
+}
+/// On one line, for a comment.
+vow one_line(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() { out.push(if s[i] < 32 || s[i] == 127 { ' ' } else { s[i] }) }
+    out
+}
+
+// ---- what the jar's own files say first ----
+
+record Hints {
+    set_tags: Map<String, List<String>>
+    pieces: Map<String, Json>
+    carvers: Map<String, String>
+    data: ProcessorData
+}
+vow read_hints(jar: Jar, id: String) -> Hints {
+    var tags: Map<String, List<String>> = new_map()
+    var h = Hints { set_tags: new_map(), pieces: new_map(), carvers: new_map(), data: new_processors() }
+    for e in jar.entries {
+        if !e.name.starts_with("data/") || !e.name.ending(".json") { continue }
+        let p = when place_of(e.name) { Some(p) => p.clone(), None => continue }
+        let path = p.rest.slice(0, p.rest.len() - 5)
+        let carver = carver_id(e.name)
+        let kind = if path.starts_with("tags/worldgen/structure_set/") { 1 } else if path.starts_with("rs_pieces_spawn_counts/") { 2 } else if path.starts_with("msl_pieces_spawn_counts/") { 3 } else if path.starts_with("rs_spawners/") { 4 } else if path.starts_with("worldgen/processor_list/") { 5 } else if path == "moogs_structures/replace_vanilla" { 6 } else if carver != "" { 7 } else { 0 }
+        if kind == 0 { continue }
+        let s = when take zip_read(jar.data, e) { Ok(s) => s, Err(_) => continue }
+        if kind == 7 {
+            when lenient_json(s) {
+                Some(v) => when take java_carver_type(v) { Some(t) => h.carvers.insert(carver, t), None => {} }
+                None => {}
+            }
+            continue
+        }
+        let v = when take strict_json(if kind == 1 { without_mark(s) } else { s }) { Some(v) => v, None => continue }
+        when kind {
+            1 => {
+                var names: List<String> = []
+                for x in v.at("values").items() { if is_text(x) { names.push(x.word()) } else if is_text(x.at("id")) { names.push(x.word_at("id")) } }
+                tags.insert("{p.ns}:{without(path, "tags/worldgen/structure_set/")}", names)
+            }
+            2 => { if is_text(v.at("target_structure")) { h.pieces.insert(v.word_at("target_structure"), pieces_of(v)) } }
+            3 => h.pieces.insert("{p.ns}:{without(path, "msl_pieces_spawn_counts/")}", pieces_of(v))
+            4 => {
+                var mobs: List<Mob> = []
+                for m in v.at("mobs").items() {
+                    let w = real_number(m.at("weight")).unwrap_or(0.0)
+                    if is_text(m.at("name")) && w != 0.0 { mobs.push(Mob { name: m.word_at("name"), weight: w }) }
+                }
+                h.data.spawners.insert("{p.ns}:{without(path, "rs_spawners/")}", mobs)
+            }
+            5 => h.data.lists.insert("{p.ns}:{without(path, "worldgen/processor_list/")}", v)
+            _ => {
+                for set in v.at("presets").items() {
+                    if !is_true(set.at("default_enabled")) { continue }
+                    for r in set.at("replacements").items() { if is_text(r.at("vanilla_key")) { h.data.replacing.push("{p.ns} {r.word_at("vanilla_key")}") } }
+                }
+            }
+        }
+    }
+    h.set_tags = expand_tags(tags)
+    var named: List<String> = []
+    for l in h.data.lists.values { compat_mods(l, edit named) }
+    h.data.compat = named.filter(|m| is_loaded(id, m))
+    h
+}
+
+// ---- the carry itself ----
+
+record MachineFile { entry: String, file: String, recipe: Json }
+
+vow carry(jar: Jar, jar_name: String, info: JarInfo) -> Result<Carried, String> {
+    let id = info.id.clone()
+    let folder = folder_id(id)
+    if folder == "" { return Err("mod id {quoted(id)} is not [a-z0-9_-]\{1,64\}: rename it before carrying over") }
+    var r = Report {
+        copied: 0, namespaces: extra_namespaces(jar, id), outside: [], unreadable: new_map(), recipes_upgraded: 0, loot_upgraded: 0, advancements_upgraded: 0, predicates_upgraded: 0,
+        damage: new_map(), worldgen: 0, recipes_kept: [], old_results: 0, recipes_unregistered: [], loot_unregistered: [], recipes_off: [], definitions: 0,
+        blocks: new_map(), blocks_unknown: new_map(), items: 0, types: new_upgrade(), machines: 0, machine_recipes: 0,
+    }
+    var inside: Map<String, String> = new_map()
+    var outside: Map<String, String> = new_map()
+    var owned = [id.clone()]
+    for n in r.namespaces { owned.push(n.clone()) }
+    var hints = read_hints(jar, id)
+    // Another namespace's carver stays outside anyway.
+    var carvers: Map<String, String> = new_map()
+    for i, c in hints.carvers.keys { if owned.contains(space_of(c)) { carvers.insert(c.clone(), hints.carvers.values[i].clone()) } }
+    var present: Map<String, Bool> = new_map()
+    for e in jar.entries { present.insert(e.name.clone(), true) }
+    var blockstates: Map<String, Json> = new_map()
+    var item_models: List<String> = []
+    var overrides: Map<String, List<String>> = new_map()
+    var machine_files: List<MachineFile> = []
+    var left = 1 << 30
+    for e in jar.entries {
+        let name = e.name.clone()
+        let p = when place_of(name) { Some(p) => p.clone(), None => continue }
+        if name.contains("\\") || name.contains(":") || name.split("/").any(|x| x == ".." || x == "") { continue }
+        let own_file = owned.contains(p.ns)
+        if e.size > min(left, 64 << 20) { return Err("{name}: an entry unpacks to more than {min(left, 64 << 20) >> 20} MiB: refused") }
+        left -= e.size
+        var s = when take zip_read(jar.data, e) { Ok(s) => s, Err(why) => { return Err("{name}: {why}") } }
+        if !own_file && !shared_tag(p) && !shared_atlas(p) {
+            r.outside.push(name.clone())
+            outside.insert(name, s)
+            continue
+        }
+        var doc = Null
+        var changed = false
+        var why = file_problem(name, edit s, edit doc, edit changed)
+        if why == "" && carver_id(name) != "" {
+            when carvers.get(carver_id(name)) { Some(t) => { why = "carver type {t} is the mod's Java code; the game generates vanilla's carvers only" }, None => {} }
+        }
+        let data = p.root == "data"
+        let json = name.ending(".json")
+        let off = data && json && p.rest.starts_with("recipe/") && doc.has("neoforge:conditions") && !conditions_pass(doc, id)
+        if off { r.recipes_off.push(name.clone()) }
+        if why != "" || off {
+            if why != "" { r.unreadable.insert(name.clone(), why) }
+            if changed { s = show_json(doc) }
+            r.outside.push(name.clone())
+            outside.insert(name, s)
+            continue
+        }
+        r.copied += 1
+        let rel = if own_file { p.rest.clone() } else { "" }
+        let own = p.ns == id
+        if data && (rel.starts_with("worldgen/") || rel.starts_with("structure/")) { r.worldgen += 1 }
+        if !data && json && (rel.starts_with("models/") || rel.starts_with("blockstates/")) && renamed_assets(edit doc) { changed = true }
+        if data && json && rel.starts_with("recipe/") {
+            let file = without(rel, "recipe/")
+            let renamed = renamed_ids(edit doc)
+            if doc.word_at("type").starts_with("minecraft:") { pull(edit doc, "neoforge:conditions") }
+            let old = old_result(doc)
+            let upgraded = !old && upgrade_recipe(edit doc)
+            if upgraded { r.recipes_upgraded += 1 } else {
+                if old { r.old_results += 1 }
+                r.recipes_kept.push(file.clone())
+            }
+            if upgraded || renamed { changed = true }
+            if doc.word_at("type").contains(":") && space_of(doc.word_at("type")) == id { machine_files.push(MachineFile { entry: name.clone(), file: file, recipe: doc.clone() }) }
+        } else if data && json && rel.starts_with("worldgen/") && rel.split("/").len() > 2 {
+            let kind = rel.split("/")[1].clone()
+            if carry_processors(kind, edit doc, hints.data, edit r.types.carried) { changed = true }
+            if carry_rule_tests(kind, edit doc, edit r.types.rule_tests) { changed = true }
+            if upgrade_world(kind, edit doc, edit r.types, hints.set_tags) { changed = true }
+            if kind == "biome" && drop_carvers(edit doc, carvers) { changed = true }
+            if kind == "structure" {
+                let structure = "{p.ns}:{rel.slice(19, rel.len() - 5)}"
+                when hints.pieces.get(structure) {
+                    Some(pieces) => { if is_object(doc.at("horizon:piece_limited")) {
+                        put_in(edit doc, "horizon:piece_limited", "pieces", pieces)
+                        changed = true
+                    } }
+                    None => {}
+                }
+            }
+        } else if data && json && rel.starts_with("lithostitched/worldgen_modifier/") {
+            let path = without(rel, "lithostitched/worldgen_modifier/")
+            when take lithostitched_modifier(doc, id, edit r.types.added_to, edit r.types.left) {
+                Some(m) => {
+                    if m.kind == "biome_modifier" {
+                        inside.insert("data/{id}/neoforge/biome_modifier/lithostitched/{path}", show_json(m.file))
+                    } else {
+                        var added = m.file.clone()
+                        carry_processors(m.kind, edit added, hints.data, edit r.types.carried)
+                        carry_rule_tests(m.kind, edit added, edit r.types.rule_tests)
+                        upgrade_world(m.kind, edit added, edit r.types, hints.set_tags)
+                        inside.insert("data/{id}/worldgen/{m.kind}/horizon_added/{path}", show_json(added))
+                    }
+                }
+                None => {}
+            }
+        } else if data && json && rel.starts_with("trial_spawner/") {
+            if upgrade_trial_spawner(edit doc) { changed = true }
+        } else if data && json && (rel.starts_with("neoforge/biome_modifier/") || rel.starts_with("forge/biome_modifier/")) {
+            when take translate(edit doc, edit r.types.rules_lost) {
+                Some(t) => {
+                    count(edit r.types.translated, t.kind)
+                    changed = true
+                    var n = 2
+                    for other in t.more {
+                        while present.contains("{name.slice(0, name.len() - 5)}_{n}.json") { n += 1 }
+                        inside.insert("{name.slice(0, name.len() - 5)}_{n}.json", show_json(other))
+                        n += 1
+                    }
+                }
+                None => {}
+            }
+        } else if data && json && rel.starts_with("damage_type/") {
+            for d in java_damage_values(edit doc) {
+                count(edit r.damage, d)
+                changed = true
+            }
+        } else if data && json && rel.starts_with("advancement/") {
+            if upgrade_advancement(edit doc) {
+                r.advancements_upgraded += 1
+                changed = true
+            }
+        } else if data && json && rel.starts_with("loot_table/") {
+            let before = doc.clone()
+            upgrade_loot(edit doc)
+            renamed_ids(edit doc)
+            if doc != before {
+                r.loot_upgraded += 1
+                changed = true
+            }
+        } else if data && json && rel.starts_with("predicate/") {
+            let before = doc.clone()
+            upgrade_predicate(edit doc)
+            renamed_ids(edit doc)
+            if doc != before {
+                r.predicates_upgraded += 1
+                changed = true
+            }
+        } else if own && json && rel.starts_with("blockstates/") {
+            blockstates.insert(rel.slice(12, rel.len() - 5), doc.clone())
+        } else if own && json && rel.starts_with("models/item/") {
+            let m = rel.slice(12, rel.len() - 5)
+            add_word(edit item_models, m)
+            for o in doc.at("overrides").items() {
+                let target = o.word_at("model")
+                if target.starts_with("{id}:item/") && target != "{id}:item/{m}" {
+                    var to = overrides.get(m).unwrap_or([])
+                    to.push(without(target, "{id}:item/"))
+                    overrides.insert(m.clone(), to)
+                }
+            }
+        }
+        if changed { s = show_json(doc) }
+        inside.insert(new_folder(name, present), s)
+    }
+
+    if id == "ctov" {
+        for file in ["pillager_outposts", "villages"] {
+            var entries: List<Json> = []
+            for x in if file == "villages" { ctov_villages() } else { ctov_outposts() } {
+                if inside.contains("data/ctov/worldgen/structure/{without(x.structure, "ctov:")}.json") { entries.push(made([field("structure", x.structure), kv("weight", int(x.weight))])) }
+            }
+            if entries.len() == 0 { continue }
+            count_by(edit r.types.added_to, "minecraft:{file}", entries.len())
+            inside.insert("data/{id}/worldgen/structure_set/horizon_added/{file}.json", show_json(made([field("horizon:add_to", "minecraft:{file}"), kv("structures", JList(entries))])))
+        }
+    }
+
+    // Models that another item only switches to are looks, not items.
+    let looks = variant_models(overrides)
+    item_models = item_models.filter(|m| !looks.contains(m))
+    item_models.sort()
+    for m in item_models {
+        let def = "assets/{id}/items/{m}.json"
+        if !inside.contains(def) {
+            inside.insert(def, show_json(made([kv("model", made([field("type", "minecraft:model"), field("model", "{id}:item/{m}")]))])))
+            r.definitions += 1
+        }
+    }
+    let pickaxe = tagged_pickaxe(inside)
+    for i, b in blockstates.keys {
+        var t = block_template(b, blockstates.values[i])
+        if t == "" {
+            r.blocks_unknown.insert(b.clone(), "no template for properties [{properties(blockstates.values[i]).join(", ")}]")
+            continue
+        }
+        // A pickaxe mines it, so it is stone rather than oak.
+        if pickaxe.contains("{id}:{b}") && ["slab", "stairs", "button", "pressure_plate"].contains(without(t, "minecraft:oak_")) { t = t.replace_all("oak_", "stone_") }
+        inside.insert("data/{id}/horizon/block/{b}.json", show_json(made([field("template", t)])))
+        r.blocks.insert(b.clone(), t)
+    }
+    let armor = tagged_armor(inside)
+    for m in item_models {
+        if blockstates.contains(m) { continue }
+        var v = made([field("template", "minecraft:stick")])
+        when armor.get("{id}:{m}") {
+            Some(slot) => {
+                put(edit v, "max_stack_size", int(1))
+                put(edit v, "components", made([kv("minecraft:equippable", made([field("slot", slot)]))]))
+            }
+            None => {}
+        }
+        inside.insert("data/{id}/horizon/item/{m}.json", show_json(v))
+        r.items += 1
+    }
+    let gone = unregistered(inside, id, owned, edit r)
+    add_machines(edit inside, machine_files, id, edit r)
+
+    if folder != id {
+        r.namespaces = r.namespaces.filter(|n| n != folder)
+        var all = [id.clone()]
+        for n in r.namespaces { all.push(n.clone()) }
+        r.namespaces = all
+    }
+    let license = if info.license == "" { "not stated" } else { one_line(info.license) }
+    var manifest = "# Carried over from {one_line(jar_name)} by horizon-port-pack, for local use only.\n# Licence: {license}\nid = {toml_quote(folder)}\nname = {toml_quote(if info.name == "" { id } else { info.name.clone() })}\nversion = {toml_quote(manifest_version(info.version))}\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n"
+    if r.namespaces.len() > 0 { manifest += "namespaces = [{r.namespaces.map(|n| toml_quote(n)).join(", ")}]\n" }
+    inside.insert("horizon-mod.toml", manifest)
+    Ok(Carried { report: r, inside: inside, outside: outside, gone: gone })
+}
+/// Carvers and configured features under 26.3's folder names.
+vow new_folder(name: String, present: Map<String, Bool>) -> String {
+    let p = name.split("/")
+    if p.len() < 5 || p[0] != "data" || p[2] != "worldgen" || !p[3].starts_with("configured_") { return name.clone() }
+    if p[3] != "configured_carver" && p[3] != "configured_feature" { return name.clone() }
+    let start = "data/{p[1]}/worldgen/"
+    let to = "{start}{name.slice(start.len() + 11, name.len())}"
+    if present.contains(to) { name.clone() } else { to }
+}
+vow variant_models(overrides: Map<String, List<String>>) -> List<String> {
+    var targets: List<String> = []
+    for list in overrides.values { for t in list { add_word(edit targets, t) } }
+    var todo = overrides.keys.filter(|m| !targets.contains(m))
+    var out: List<String> = []
+    while todo.len() > 0 {
+        let m = todo.take_last()
+        for t in overrides.get(m).unwrap_or([]) {
+            if !out.contains(t) {
+                out.push(t.clone())
+                todo.push(t.clone())
+            }
+        }
+    }
+    out
+}
+vow json_in(files: Map<String, String>, name: String) -> Json { when files.get(name) { Some(s) => strict_json(s).unwrap_or(Null), None => Null } }
+vow tag_values(v: Json) -> List<String> { v.at("values").items().map(|e| if is_text(e) { e.word() } else { e.word_at("id") }) }
+
+/// Follows tags to what they hold.
+vow tag_members(files: Map<String, String>, folders: List<String>, tag: String) -> List<String> {
+    var out: List<String> = []
+    var seen: List<String> = []
+    var todo = [tag.clone()]
+    while todo.len() > 0 {
+        let t = todo.take_last()
+        if seen.contains(t) { continue }
+        seen.push(t.clone())
+        let ns = if t.contains(":") { space_of(t) } else { "minecraft" }
+        for f in folders {
+            let name = "data/{ns}/tags/{f}/{without(t, "{ns}:")}.json"
+            if !files.contains(name) { continue }
+            for v in tag_values(json_in(files, name)) { if v.starts_with("#") { todo.push(v.slice(1, v.len())) } else { out.push(v.clone()) } }
+            break
+        }
+    }
+    out
+}
+vow tagged_pickaxe(files: Map<String, String>) -> Map<String, Bool> {
+    var out: Map<String, Bool> = new_map()
+    for b in tag_members(files, ["block", "blocks"], "minecraft:mineable/pickaxe") { out.insert(b.clone(), true) }
+    out
+}
+/// The slot each item in vanilla's armour tags is worn in.
+vow tagged_armor(files: Map<String, String>) -> Map<String, String> {
+    var out: Map<String, String> = new_map()
+    let tags = ["head_armor", "chest_armor", "leg_armor", "foot_armor"]
+    let slots = ["head", "chest", "legs", "feet"]
+    for i, t in tags { for x in tag_members(files, ["item"], "minecraft:{t}") { if !out.contains(x) { out.insert(x.clone(), slots[i].clone()) } } }
+    out
+}
+
+/// Finds recipes and loot tables that name an item the mod no longer has: the
+/// game refuses a whole set of files for one of those. They go outside.
+vow unregistered(inside: Map<String, String>, id: String, owned: List<String>, r: edit Report) -> Map<String, Bool> {
+    var declared: Map<String, Bool> = new_map()
+    for name in inside.keys {
+        for kind in ["block", "item"] {
+            let start = "data/{id}/horizon/{kind}/"
+            if !name.starts_with(start) { continue }
+            let last = last_part(name, "/")
+            let end = last_part(last, ".")
+            let rel = name.slice(start.len(), if last.contains(".") { name.len() - end.len() - 1 } else { name.len() })
+            if kind == "item" || json_in(inside, name).at("item") != JBool(false) { declared.insert("{id}:{rel}", true) }
+        }
+    }
+    var gone: Map<String, Bool> = new_map()
+    for name in inside.keys {
+        let p = when place_of(name) { Some(p) => p.clone(), None => continue }
+        let recipe = p.rest.starts_with("recipe/")
+        if p.root != "data" || !owned.contains(p.ns) || !(recipe || p.rest.starts_with("loot_table/")) { continue }
+        let v = when take strict_json(inside.get(name).unwrap_or("")) { Some(v) => v, None => continue }
+        var items: List<String> = []
+        if recipe { items = recipe_items(v) } else { loot_items(v, edit items) }
+        if !items.any(|i| i.contains(":") && owned.contains(space_of(i)) && !declared.contains(i)) && !own_components(v, owned) { continue }
+        gone.insert(name.clone(), true)
+        r.copied = max(0, r.copied - 1)
+        if recipe { r.recipes_unregistered.push(name.clone()) } else { r.loot_unregistered.push(name.clone()) }
+    }
+    r.recipes_unregistered.sort()
+    r.loot_unregistered.sort()
+    gone
+}
+
+/// Turns the mod's own processing recipes into machines, one for each type.
+vow add_machines(inside: edit Map<String, String>, files: List<MachineFile>, id: String, r: edit Report) {
+    var kinds: Map<String, List<Json>> = new_map()
+    var sources: Map<String, List<String>> = new_map()
+    for f in files {
+        if r.recipes_unregistered.contains(f.entry) { continue }
+        when take machine_recipe(f.recipe) {
+            Some(m) => {
+                let kind = f.recipe.word_at("type")
+                var list = kinds.get(kind).unwrap_or([])
+                list.push(m)
+                kinds.insert(kind.clone(), list)
+                var from = sources.get(kind).unwrap_or([])
+                from.push(f.file.clone())
+                sources.insert(kind, from)
+            }
+            None => {}
+        }
+    }
+    var converted: Map<String, Int> = new_map()
+    for i, kind in kinds.keys {
+        let path = without(kind, "{id}:")
+        if !safe_machine_path(path) { continue }
+        let text = show_json(JObject([kv("recipes", JList(kinds.values[i].clone()))]))
+        if text.len() > 16 << 20 { continue }
+        inside.insert("data/{id}/horizon/machine/{path}.json", text)
+        r.machines += 1
+        r.machine_recipes += kinds.values[i].len()
+        for f in sources.values[i] { count(edit converted, f) }
+    }
+    var kept: List<String> = []
+    for f in r.recipes_kept { if converted.get(f).unwrap_or(0) > 0 { count_by(edit converted, f, -1) } else { kept.push(f.clone()) } }
+    r.recipes_kept = kept
+}

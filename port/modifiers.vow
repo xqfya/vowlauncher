@@ -1,0 +1,157 @@
+// Biome modifiers of mods' own types as NeoForge's, and processing recipes as
+// machines. Port of Horizon's horizon-port-pack: biome_modifiers.rs and machine.rs.
+import "value.vow"
+import "formats.vow"
+
+/// Why a modifier cannot be written exactly, or "".
+vow inexact(v: Json) -> String {
+    if v.word_at("type") == "repurposed_structures:additions_temperature_modifier" {
+        "its type picks biomes by their names and temperature in the mod's Java, which no biome selector says"
+    } else { "" }
+}
+record Translated { kind: String, more: List<Json> }
+vow needed(v: Json, k: String) -> Option<Json> { if v.has(k) { Some(v.at(k)) } else { None } }
+vow needed_word(v: Json, k: String) -> Option<String> { if is_text(v.at(k)) { Some(v.word_at(k)) } else { None } }
+vow add_features(biomes: take Json, features: take Json, step: String) -> Json { made([field("type", "neoforge:add_features"), kv("biomes", biomes), kv("features", features), field("step", step)]) }
+vow add_spawns(biomes: take Json, spawners: take Json) -> Json { made([field("type", "neoforge:add_spawns"), kv("biomes", biomes), kv("spawners", spawners)]) }
+vow listed(set: Json) -> List<Json> { if is_list(set) { set.items() } else { [set.clone()] } }
+vow nothing(set: Json) -> Bool { is_null(set) || (is_list(set) && set.size() == 0) }
+vow combine(kind: String, sets: take List<Json>) -> Json { if sets.len() == 1 { sets[0].clone() } else { made([field("type", kind), kv("values", JList(sets))]) } }
+vow all_biomes(sets: take List<Json>) -> Json { combine("neoforge:and", sets) }
+vow any_biomes(sets: take List<Json>) -> Json { combine("neoforge:or", sets) }
+vow not_biomes(set: take Json) -> Json { made([field("type", "neoforge:not"), kv("value", set)]) }
+/// Biomes with a base temperature in this range; `Null` leaves an end open.
+vow climate(low: Json, high: Json) -> Json {
+    var range = JObject([])
+    if is_number(low) { put(edit range, "min", JNumber(show_float(real_number(low).unwrap_or(0.0)))) }
+    if is_number(high) { put(edit range, "max", JNumber(show_float(real_number(high).unwrap_or(0.0)))) }
+    made([field("type", "horizon:climate"), kv("temperature", range)])
+}
+
+/// Rewrites `v` if its type is one known here; `more` go beside it.
+vow translate(v: edit Json, lost: edit Map<String, Int>) -> Option<Translated> {
+    let kind = needed_word(v, "type")?
+    let new = translated(kind, v, edit lost)?
+    if new.len() == 0 { return None }
+    let from = v.clone()
+    let kept = new.map(|n| {
+        var out = n.clone()
+        for k in ["neoforge:conditions", "forge:conditions"] { if from.has(k) { put(edit out, k, from.at(k)) } }
+        out
+    })
+    v = kept[0].clone()
+    var more: List<Json> = []
+    for i in 1..kept.len() { more.push(kept[i].clone()) }
+    Some(Translated { kind: kind, more: more })
+}
+vow translated(kind: String, v: Json, lost: edit Map<String, Int>) -> Option<List<Json>> {
+    let ns = space_of(kind)
+    let path = without(kind, "{ns}:")
+    if (ns == "mysticalagriculture" && ["inferium_ore", "prosperity_ore", "soulstone"].contains(path)) || (ns == "mysticalagradditions" && ["nether_inferium_ore", "nether_prosperity_ore", "end_inferium_ore", "end_prosperity_ore"].contains(path)) {
+        return Some([add_features(needed(v, "biomes")?, needed(v, "feature")?, if path == "soulstone" { "raw_generation" } else { "underground_ores" })])
+    }
+    when kind {
+        "bigreactors:oregen_yellorite" => Some([add_features(needed(v, "biomes")?, needed(v, "feature")?, "underground_ores")])
+        "bigreactors:oregen_anglesite" => Some([add_features(all_biomes([str("#minecraft:is_end"), needed(v, "biomes")?]), needed(v, "feature")?, "underground_ores")])
+        "bigreactors:oregen_benitoite" => Some([add_features(all_biomes([str("#minecraft:is_nether"), needed(v, "biomes")?]), needed(v, "feature")?, "underground_ores")])
+        "actuallyadditions:bool_config_feature_modifier" => {
+            if v.has("boolConfig") { count(edit lost, "{kind}: boolConfig") }
+            Some([add_features(needed(v, "biomes")?, needed(v, "features")?, needed_word(v, "step")?)])
+        }
+        "repurposed_structures:additions_modifier" => Some([add_features(needed(v, "biomes")?, needed(v, "feature")?, needed_word(v, "step")?)])
+        "repurposed_structures:removals_modifier" => Some([made([field("type", "neoforge:remove_features"), kv("biomes", needed(v, "biomes")?), kv("features", needed(v, "feature")?), kv("steps", needed(v, "step")?)])])
+        "productivebees:nest" => {
+            if !is_number(v.at("maxTemperature")) { return None }
+            let below = not_biomes(climate(v.at("maxTemperature"), Null))
+            let step = lower(needed_word(v, "generation_stage")?)
+            Some([add_features(all_biomes([needed(v, "biomes")?, below]), needed(v, "features")?, step)])
+        }
+        "farmersdelight:add_features_by_filter" => {
+            var sets = [needed(v, "allowed_biomes")?]
+            if !nothing(v.at("denied_biomes")) { sets.push(not_biomes(any_biomes(listed(v.at("denied_biomes"))))) }
+            for k in ["min_temperature", "max_temperature"] { if v.has(k) && !is_number(v.at(k)) { return None } }
+            if v.has("min_temperature") || v.has("max_temperature") { sets.push(climate(v.at("min_temperature"), v.at("max_temperature"))) }
+            Some([add_features(all_biomes(sets), needed(v, "features")?, needed_word(v, "step")?)])
+        }
+        "aquaculture:mob_spawn" => {
+            var sets = [needed(v, "includeBiomes")?]
+            if !nothing(v.at("excludeBiomes")) { sets.push(not_biomes(any_biomes(listed(v.at("excludeBiomes"))))) }
+            Some([add_spawns(all_biomes(sets), needed(v, "spawn")?)])
+        }
+        "aquaculture:fish_spawn" => {
+            let include = listed(needed(v, "includeBiomes")?)
+            let exclude = listed(needed(v, "excludeBiomes")?)
+            let mobs = needed(v, "spawn")?
+            let valid = not_biomes(any_biomes([str("#minecraft:is_nether"), str("#minecraft:is_end"), str("#c:is_void")]))
+            if include.len() == 0 { return None }
+            if is_word(include[0], "#aquaculture:empty") && exclude.len() > 0 { return Some([add_spawns(all_biomes([valid, not_biomes(any_biomes(exclude))]), mobs)]) }
+            if is_true(v.at("and")) {
+                var sets = [valid]
+                for i in include { sets.push(i.clone()) }
+                return Some([add_spawns(all_biomes(sets), mobs)])
+            }
+            Some(include.map(|set| {
+                var sets = [valid.clone(), set.clone()]
+                if exclude.len() > 0 { sets.push(not_biomes(any_biomes(exclude.clone()))) }
+                add_spawns(all_biomes(sets), mobs.clone())
+            }))
+        }
+        _ => None
+    }
+}
+
+// ---- machines ----
+
+vow id_byte(c: U8, slash: Bool) -> Bool { (c >= 'a' && c <= 'z') || is_digit(c) || c == '_' || c == '.' || c == '-' || (slash && c == '/') }
+vow namespaced_id(id: String) -> Bool {
+    let ns = space_of(id)
+    if ns == "" || ns.len() + 1 >= id.len() { return false }
+    for i in 0..id.len() { if i != ns.len() && !id_byte(id[i], i > ns.len()) { return false } }
+    true
+}
+vow first_of(v: Json, keys: List<String>) -> String {
+    for k in keys { if v.has(k) { return k.clone() } }
+    ""
+}
+vow u32_of(j: Json) -> Option<Int> { when whole_number(j) { Some(n) => if n >= 0 && n <= 4294967295 { Some(n) } else { None }, None => None } }
+vow machine_input(v: Json) -> Bool {
+    if is_text(v) { return namespaced_id(without(v.word(), "#")) }
+    is_list(v) && v.size() > 0 && v.items().all(|x| is_text(x) && namespaced_id(x.word()))
+}
+vow machine_output(v: Json) -> Option<Json> {
+    if is_text(v) { return if namespaced_id(v.word()) { Some(JObject([kv("id", v.clone()), kv("count", int(1))])) } else { None } }
+    let id = if v.has("id") { v.at("id") } else { v.at("item") }
+    if !is_text(id) || !namespaced_id(id.word()) { return None }
+    let n = if v.has("count") { u32_of(v.at("count"))? } else { 1 }
+    if n < 1 || n > 99 { return None }
+    var ms = [kv("id", id), kv("count", int(n))]
+    if v.has("chance") {
+        let c = to_single(real_number(v.at("chance"))?)
+        if !(c >= 0.0 && c <= 1.0) { return None }
+        ms.push(kv("chance", JNumber(show_single(c))))
+    }
+    Some(JObject(ms))
+}
+/// One machine recipe, if it is plain processing: inputs, outputs and a time.
+vow machine_recipe(v: Json) -> Option<Json> {
+    if v.word_at("type").starts_with("minecraft:") { return None }
+    let from = first_of(v, ["ingredients", "inputs", "input", "ingredient", "items"])
+    if from == "" { return None }
+    let given = v.at(from)
+    var inputs: List<Json> = []
+    for s in if is_list(given) && from != "input" && from != "ingredient" { given.items() } else { [given] } {
+        let i = ingredient(s)?
+        if !machine_input(i) { return None }
+        inputs.push(i)
+    }
+    let to = first_of(v, ["result", "output", "results", "outputs"])
+    var outputs: List<Json> = []
+    for o in listed(v.at(to)) { outputs.push(machine_output(o)?) }
+    if inputs.len() == 0 || outputs.len() == 0 { return None }
+    let time = u32_of(v.at(first_of(v, ["processing_time", "cooking_time", "duration", "time", "ticks"])))?
+    if time == 0 { return None }
+    let cost = first_of(v, ["energy", "energy_cost", "energy_required", "power", "fe"])
+    let energy = if cost == "" { 0 } else { u32_of(v.at(cost))? }
+    Some(JObject([kv("inputs", JList(inputs)), kv("outputs", JList(outputs)), kv("time", int(time)), kv("energy", int(energy))]))
+}
+vow safe_machine_path(p: String) -> Bool { p.split("/").all(|x| x != "" && x != "." && x != ".." && !x.contains("\\") && !x.contains(":")) }

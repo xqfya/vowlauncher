@@ -1,0 +1,7 @@
+// Stands in for Java: writes down how it was started.
+import "../../lib/system.vow"
+vow main() uses Console, Env, Clock {
+    for a in args() { print(a) }
+    sleep(parse_int(env("VOW_TEST_JAVA_MS").unwrap_or("200")).unwrap_or(200))
+    exit(parse_int(env("VOW_TEST_JAVA_EXIT").unwrap_or("0")).unwrap_or(0))
+}

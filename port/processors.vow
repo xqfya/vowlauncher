@@ -1,0 +1,388 @@
+// Structure processors that structure mods wrote in Java, as data the game can
+// run, and Lithostitched's modifiers as files the game merges. Port of Horizon's
+// horizon-port-pack: processors.rs and lithostitched.rs.
+import "value.vow"
+
+record Mob { name: String, weight: Float }
+record ProcessorData {
+    /// Repurposed Structures' spawner lists by id.
+    spawners: Map<String, List<Mob>>
+    /// Moog's "replace vanilla" presets that are on: "<mod> <key>".
+    replacing: List<String>
+    /// The mod's processor lists by id.
+    lists: Map<String, Json>
+    /// Mods that its compatibility processors name and that are there.
+    compat: List<String>
+}
+vow new_processors() -> ProcessorData { ProcessorData { spawners: new_map(), replacing: [], lists: new_map(), compat: [] } }
+
+/// Calls `f` on every processor list in a file.
+vow each_list(kind: String, v: edit Json, f: edit vow(edit Json) -> Bool) -> Bool {
+    if kind == "processor_list" { return f(edit v) }
+    if kind != "template_pool" || !is_list(v.at("elements")) { return false }
+    change(edit v, "elements", edit |es| change_all(edit es, edit |e| change(edit e, "element", edit |x| {
+        if is_list(x.at("elements")) { change(edit x, "elements", edit |xs| change_all(edit xs, edit |y| change(edit y, "processors", edit |p| f(edit p)))) } else { change(edit x, "processors", edit |p| f(edit p)) }
+    })))
+}
+/// Calls `f` on the processors of a list: `{ "processors": [...] }` or `[...]`.
+vow with_processors(list: edit Json, f: edit vow(edit Json) -> Bool) -> Bool {
+    if is_list(list) { return f(edit list) }
+    if is_list(list.at("processors")) { return change(edit list, "processors", edit |p| f(edit p)) }
+    false
+}
+vow processors_of(list: Json) -> Option<List<Json>> {
+    if is_list(list) { Some(list.items()) } else if is_list(list.at("processors")) { Some(list.at("processors").items()) } else { None }
+}
+
+/// Rewrites the processors that have a form in data.
+vow carry_processors(kind: String, v: edit Json, data: ProcessorData, carried: edit Map<String, Int>) -> Bool {
+    each_list(kind, edit v, edit |list| with_processors(edit list, edit |ps| carry_all(edit ps, data, edit carried, 0)))
+}
+/// `list` is a list of processors; `depth` how many pillars deep it is.
+vow carry_all(list: edit Json, data: ProcessorData, carried: edit Map<String, Int>, depth: Int) -> Bool {
+    var changed = false
+    var out: List<Json> = []
+    for p in list.items() {
+        let kind = p.word_at("processor_type")
+        if kind == "ctov:modular_compat" {
+            changed = true
+            count(edit carried, kind)
+            if !data.compat.contains(p.word_at("modid")) { continue }
+            let reference = made([field("processor_type", "lithostitched:reference"), kv("processor_lists", p.at("reference"))])
+            out.push(reference)
+            continue
+        }
+        when take processor_data(kind, p, data, edit carried, depth) {
+            Some(ps) => {
+                count(edit carried, kind)
+                for x in ps { out.push(x.clone()) }
+                changed = true
+            }
+            None => out.push(p.clone())
+        }
+    }
+    list = JList(out)
+    changed
+}
+const LITHOSTITCHED: List<String> = ["lithostitched:block_swap", "lithostitched:reference", "lithostitched:apply_random", "lithostitched:condition", "lithostitched:set_block", "lithostitched:discard_input"]
+
+/// The lists inside one of Lithostitched's processors.
+vow inner_lists(p: edit Json, f: edit vow(edit Json) -> Bool) -> Bool {
+    let t = p.word_at("processor_type")
+    if t == "lithostitched:apply_random" && is_list(p.at("processor_lists")) {
+        return change(edit p, "processor_lists", edit |ls| change_all(edit ls, edit |e| if is_text(e.at("data")) { false } else { change(edit e, "data", edit |d| f(edit d)) }))
+    }
+    if t == "lithostitched:condition" {
+        // In the order of their names.
+        let other = change(edit p, "else", edit |l| f(edit l))
+        let then = change(edit p, "then", edit |l| f(edit l))
+        return other || then
+    }
+    false
+}
+vow pillar_type(kind: String) -> String {
+    when kind {
+        "repurposed_structures:pillar_processor" => "horizon:pillar"
+        "moogs_structures:pillar_processor" => "horizon:pillar"
+        "repurposed_structures:bottom_pillar_processor" => "horizon:bottom_pillar"
+        "repurposed_structures:close_off_fluid_sources_processor" => "horizon:close_off_fluid_sources"
+        "moogs_structures:close_off_fluid_sources_processor" => "horizon:close_off_fluid_sources"
+        "repurposed_structures:close_off_air_sources_processor" => "horizon:close_off_air_sources"
+        _ => ""
+    }
+}
+vow some_list(x: take Json) -> Option<List<Json>> { Some([x]) }
+
+/// What goes in a Java processor's place, or `None` if it has no form in data.
+vow processor_data(kind: String, p: Json, data: ProcessorData, carried: edit Map<String, Int>, depth: Int) -> Option<List<Json>> {
+    if LITHOSTITCHED.contains(kind) {
+        var out = p.clone()
+        let changed = inner_lists(edit out, edit |list| {
+            let one = list.has("processor_type")
+            if one { list = JList([list.clone()]) }
+            with_processors(edit list, edit |ps| carry_all(edit ps, data, edit carried, 0)) || one
+        })
+        return if changed { Some([out]) } else { None }
+    }
+    let to = pillar_type(kind)
+    if to != "" {
+        var out = p.clone()
+        put(edit out, "processor_type", str(to))
+        let list = pull(edit out, "pillar_processor_list").unwrap_or(Null)
+        if depth == 0 && !is_null(list) && !is_word(list, "minecraft:empty") {
+            when take referenced(list, data) {
+                Some(ps) => {
+                    var inner = JList(ps)
+                    carry_all(edit inner, data, edit carried, depth + 1)
+                    put(edit out, "pillar_processor_list", made([kv("processors", inner)]))
+                }
+                None => {}
+            }
+        }
+        return Some([out])
+    }
+    when kind {
+        "repurposed_structures:structure_void_processor" => some_list(made([field("processor_type", "minecraft:block_ignore"), kv("blocks", JList([str("minecraft:structure_void")]))]))
+        "repurposed_structures:waterlogging_when_replacing_water_processor" => some_list(made([field("processor_type", "horizon:waterlog_in_world_water")]))
+        "repurposed_structures:mineshaft_sky_view_processor" => some_list(made([field("processor_type", "horizon:mineshaft_sky_view")]))
+        "moogs_structures:spawner_randomizing_processor" => {
+            if !is_list(p.at("weighted_entities")) { return None }
+            var mobs: List<Json> = []
+            for e in p.at("weighted_entities").items() {
+                if !is_text(e.at("entity")) || !is_number(e.at("weight")) { return None }
+                var entity = e.at("nbt")
+                if !is_object(entity) { entity = JObject([]) }
+                put(edit entity, "id", e.at("entity"))
+                mobs.push(made([kv("entity", entity), kv("weight", float_json(e.at("weight")))]))
+            }
+            some_list(spawner_mobs(p, mobs, Null))
+        }
+        "repurposed_structures:spawner_randomizing_processor" => {
+            when take data.spawners.get(p.word_at("rs_spawner_resourcelocation")) {
+                Some(list) => {
+                    let mobs = list.map(|m| made([kv("entity", made([field("id", m.name)])), kv("weight", JNumber(show_float(m.weight)))]))
+                    var rules = Null
+                    for k in ["block", "sky"] {
+                        let l = p.at("valid_{k}_light_level")
+                        if !p.has("valid_{k}_light_level") { continue }
+                        let low = if is_number(l) { whole_number(l) } else { whole_number(l.at("min_inclusive")) }
+                        let high = if is_number(l) { whole_number(l) } else { whole_number(l.at("max_inclusive")) }
+                        if !is_some(low) || !is_some(high) { return None }
+                        put(edit rules, "{k}_light_limit", made([kv("min_inclusive", int(low.unwrap_or(0))), kv(if k == "sky" { "max_exclusive" } else { "max_inclusive" }, int(high.unwrap_or(0)))]))
+                    }
+                    some_list(spawner_mobs(p, mobs, rules))
+                }
+                None => None
+            }
+        }
+        "moogs_structures:vanilla_loot_swap_processor" => {
+            if !is_text(p.at("modid")) || !is_text(p.at("vanilla_key")) || data.replacing.contains("{p.word_at("modid")} {p.word_at("vanilla_key")}") { return None }
+            Some([])
+        }
+        "moogs_structures:trial_spawner_randomizing_processor" => {
+            if !is_text(p.at("normal_config")) { return None }
+            var nbt = JObject([kv("normal_config", p.at("normal_config"))])
+            if is_text(p.at("ominous_config")) { put(edit nbt, "ominous_config", p.at("ominous_config")) }
+            var rules: List<Json> = []
+            for s in ["inactive", "waiting_for_players", "active", "waiting_for_reward_ejection", "ejecting_reward", "cooldown"] {
+                for o in ["false", "true"] {
+                    rules.push(state_rule("minecraft:trial_spawner", made([field("trial_spawner_state", s), field("ominous", o)]), ["server_data", "shared_data", "spawn_data", "cooldown_end_at_tick", "next_mob_spawns_at"], nbt))
+                }
+            }
+            some_list(made([field("processor_type", "minecraft:rule"), kv("rules", JList(rules))]))
+        }
+        "moogs_structures:vault_randomizing_processor" => {
+            if !is_text(p.at("loot_table")) { return None }
+            var rules: List<Json> = []
+            for f in ["north", "south", "west", "east"] {
+                for s in ["inactive", "active", "unlocking", "ejecting"] {
+                    for o in ["false", "true"] {
+                        let ominous = o == "true"
+                        let table = if ominous && is_text(p.at("ominous_loot_table")) { p.word_at("ominous_loot_table") } else { p.word_at("loot_table") }
+                        let own = p.at(if ominous { "ominous_key_item" } else { "key_item" })
+                        let key = if is_text(own) { own.word() } else if ominous { "minecraft:ominous_trial_key" } else { "minecraft:trial_key" }
+                        let config = made([field("loot_table", table), kv("key_item", made([field("id", key), kv("count", int(1))]))])
+                        rules.push(state_rule("minecraft:vault", made([field("facing", f), field("vault_state", s), field("ominous", o)]), ["server_data", "shared_data"], made([kv("config", config)])))
+                    }
+                }
+            }
+            some_list(made([field("processor_type", "minecraft:rule"), kv("rules", JList(rules))]))
+        }
+        _ => None
+    }
+}
+vow float_json(j: Json) -> Json { JNumber(show_float(real_number(j).unwrap_or(0.0))) }
+/// Keeps a block in this state, and edits what it stores.
+vow state_rule(block: String, properties: Json, remove: List<String>, nbt: Json) -> Json {
+    let state = made([field("id", block), kv("properties", properties.clone())])
+    made([
+        kv("input_predicate", made([field("predicate_type", "minecraft:blockstate_match"), kv("block_state", state.clone())])),
+        kv("location_predicate", made([field("predicate_type", "minecraft:always_true")])),
+        kv("output_state", state),
+        kv("block_entity_modifier", made([field("type", "horizon:edit"), kv("remove", strs(remove)), kv("data", nbt.clone())])),
+    ])
+}
+vow spawner_mobs(p: Json, mobs: take List<Json>, rules: take Json) -> Json {
+    var out = made([field("processor_type", "horizon:spawner_mobs"), kv("mobs", JList(mobs))])
+    for k in ["delay", "min_spawn_delay", "max_spawn_delay", "spawn_count", "max_nearby_entities", "required_player_range", "spawn_range"] {
+        if is_some(whole_number(p.at(k))) { put(edit out, k, p.at(k)) }
+    }
+    if !is_null(rules) { put(edit out, "custom_spawn_rules", rules) }
+    if p.has("spawner_replacement_block") { put(edit out, "replacement", p.at("spawner_replacement_block")) }
+    out
+}
+/// The processors of the lists that a reference names.
+vow referenced(lists: Json, data: ProcessorData) -> Option<List<Json>> {
+    if !is_list(lists) { return named_list(lists, data) }
+    if lists.items().any(|x| x.has("processor_type")) { return Some(lists.items()) }
+    var out: List<Json> = []
+    for l in lists.items() {
+        when take named_list(l, data) { Some(ps) => { for x in ps { out.push(x.clone()) } }, None => { return None } }
+    }
+    Some(out)
+}
+vow named_list(l: Json, data: ProcessorData) -> Option<List<Json>> {
+    if !is_text(l) { return processors_of(l) }
+    let id = l.word()
+    if id.starts_with("#") { return None }
+    when take data.lists.get(if id.contains(":") { id } else { "minecraft:{id}" }) { Some(j) => processors_of(j), None => None }
+}
+
+/// Repurposed Structures' rule tests under the game's own names.
+vow carry_rule_tests(kind: String, v: edit Json, carried: edit Map<String, Int>) -> Bool {
+    each_list(kind, edit v, edit |list| rename_tests(edit list, edit carried))
+}
+vow rename_tests(v: edit Json, carried: edit Map<String, Int>) -> Bool {
+    let t = v.word_at("predicate_type")
+    let to = when t {
+        "repurposed_structures:matter_phase_rule_test" => "horizon:matter_phase"
+        "repurposed_structures:piece_origin_axis_aligned_linear_pos_rule_test" => "horizon:piece_origin_axis_aligned_linear_pos"
+        "repurposed_structures:y_value_pos_rule_test" => "horizon:y_value"
+        _ => ""
+    }
+    if to != "" {
+        count(edit carried, t)
+        put(edit v, "predicate_type", str(to))
+    }
+    change_all(edit v, edit |x| rename_tests(edit x, edit carried)) || to != ""
+}
+
+/// Takes out the processors that only the mod's Java can run: a list with one
+/// would stop the game from loading it.
+vow drop_java_processors(list: edit Json, dropped: edit Map<String, Int>) -> Bool {
+    with_processors(edit list, edit |ps| {
+        var kept: List<Json> = []
+        for p in ps.items() {
+            let t = p.word_at("processor_type")
+            if t.starts_with("minecraft:") || t.starts_with("horizon:") || game_reads(p) { kept.push(p.clone()) } else { count(edit dropped, t) }
+        }
+        var changed = kept.len() != ps.size()
+        for p in edit kept {
+            let t = p.word_at("processor_type")
+            if t.starts_with("lithostitched:") {
+                if inner_lists(edit p, edit |l| drop_java_processors(edit l, edit dropped)) { changed = true }
+            } else if t == "horizon:pillar" || t == "horizon:bottom_pillar" {
+                if change(edit p, "pillar_processor_list", edit |l| drop_java_processors(edit l, edit dropped)) { changed = true }
+            }
+        }
+        ps = JList(kept)
+        changed
+    })
+}
+vow is_tag(j: Json) -> Bool { j.word().starts_with("#") }
+/// Whether the game runs one of Lithostitched's processors as it is.
+vow game_reads(p: Json) -> Bool {
+    let t = p.word_at("processor_type")
+    let lists = p.at("processor_lists")
+    if !LITHOSTITCHED.contains(t) { return false }
+    if t == "lithostitched:reference" { return if is_list(lists) { !lists.items().any(|x| is_tag(x)) } else { is_text(lists) && !is_tag(lists) } }
+    if t == "lithostitched:apply_random" { return is_list(lists) && lists.items().all(|e| !is_tag(e) && !is_tag(e.at("data"))) }
+    if t == "lithostitched:set_block" {
+        let s = p.at("state_provider").word_at("type")
+        return s == "minecraft:simple_state_provider" || s == "minecraft:weighted_state_provider"
+    }
+    if t == "lithostitched:block_swap" { return is_object(p.at("blocks")) }
+    if t == "lithostitched:condition" { return !is_null(p.at("if_true")) }
+    true
+}
+
+// ---- mobs ----
+
+/// What a mob wears and holds, by slot instead of in lists.
+vow upgrade_entity(o: edit Json) -> Bool {
+    if !is_object(o) { return false }
+    var changed = false
+    for k in ["Armor", "Hand"] {
+        let slots = if k == "Armor" { ["feet", "legs", "chest", "head"] } else { ["mainhand", "offhand"] }
+        let worn = pull(edit o, "{k}Items").unwrap_or(Null)
+        if is_list(worn) {
+            changed = true
+            for i, item in worn.items() { if i < slots.len() && item.has("id") { put_in(edit o, "equipment", slots[i], item) } }
+        }
+        let chances = pull(edit o, "{k}DropChances").unwrap_or(Null)
+        if is_list(chances) {
+            changed = true
+            for i, c in chances.items() { if i < slots.len() && is_number(c) && abs(real_number(c).unwrap_or(0.0) - 0.085) > 0.000001 { put_in(edit o, "drop_chances", slots[i], c) } }
+        }
+    }
+    changed
+}
+vow put_in(o: edit Json, name: String, key: String, value: Json) {
+    if !o.has(name) { put(edit o, name, JObject([])) }
+    change(edit o, name, edit |x| {
+        put(edit x, key, value.clone())
+        true
+    })
+}
+vow upgrade_trial_spawner(config: edit Json) -> Bool {
+    if !is_list(config.at("spawn_potentials")) { return false }
+    change(edit config, "spawn_potentials", edit |ps| change_all(edit ps, edit |p| change(edit p, "data", edit |d| change(edit d, "entity", edit |e| upgrade_entity(edit e)))))
+}
+
+// ---- modifiers ----
+
+/// A jar is checked on its own, so only it and the game are there.
+vow is_loaded(me: String, id: String) -> Bool { id == me || id == "minecraft" }
+vow conditions_pass(v: Json, me: String) -> Bool { v.at("neoforge:conditions").items().all(|c| condition_passes(c, me)) }
+vow condition_passes(c: Json, me: String) -> Bool {
+    when c.word_at("type") {
+        "neoforge:mod_loaded" => is_text(c.at("modid")) && is_loaded(me, c.word_at("modid"))
+        "neoforge:true" => true
+        "neoforge:not" => !condition_passes(c.at("value"), me)
+        "neoforge:and" => c.at("values").items().all(|x| condition_passes(x, me))
+        "neoforge:or" => c.at("values").items().any(|x| condition_passes(x, me))
+        _ => false
+    }
+}
+record Merged { kind: String, file: Json }
+/// A Lithostitched worldgen modifier as a file the game merges.
+vow lithostitched_modifier(v: Json, me: String, added: edit Map<String, Int>, left: edit Map<String, Int>) -> Option<Merged> {
+    let kind = if is_text(v.at("type")) { v.word_at("type") } else { "no type" }
+    if !conditions_pass(v, me) {
+        count(edit left, "conditions")
+        return None
+    }
+    if kind == "lithostitched:add_features" || kind == "lithostitched:remove_features" { return feature_modifier(v, kind == "lithostitched:add_features", edit left) }
+    let pools = kind == "lithostitched:add_template_pool_elements"
+    if !pools && kind != "lithostitched:add_processor_list_processors" {
+        count(edit left, kind)
+        return None
+    }
+    let list = if pools { "elements" } else { "processors" }
+    let named = v.at(if pools { "template_pools" } else { "processor_lists" })
+    let targets = if is_list(named) { named.items() } else { [named.clone()] }
+    if !targets.all(|t| is_text(t) && !is_tag(t)) || !is_list(v.at(list)) {
+        count(edit left, "target")
+        return None
+    }
+    for t in targets { count_by(edit added, t.word(), v.at(list).size()) }
+    var file = made([kv("horizon:add_to", JList(targets)), kv(list, v.at(list))])
+    if is_some(whole_number(v.at("priority"))) { put(edit file, "horizon:priority", v.at("priority")) }
+    Some(Merged { kind: if pools { "template_pool" } else { "processor_list" }, file: file })
+}
+vow feature_modifier(v: Json, add: Bool, left: edit Map<String, Int>) -> Option<Merged> {
+    let predicate = v.at("predicate").at("type")
+    if is_text(predicate) && !predicate.word().ending(":config") {
+        count(edit left, "predicate")
+        return None
+    }
+    let b = v.at("biomes")
+    let biomes = if b.word_at("type") == "lithostitched:holder_set" { b.at("set") } else if is_text(b) || is_list(b) { b } else { Null }
+    let step = v.at("step")
+    if is_null(biomes) || is_null(v.at("features")) || (add && is_null(step)) {
+        count(edit left, "target")
+        return None
+    }
+    var file = made([field("type", if add { "neoforge:add_features" } else { "neoforge:remove_features" }), kv("biomes", biomes), kv("features", v.at("features"))])
+    if !is_null(step) { put(edit file, if add { "step" } else { "steps" }, step) }
+    Some(Merged { kind: "biome_modifier", file: file })
+}
+/// The mods that `ctov:modular_compat` processors name.
+vow compat_mods(v: Json, out: edit List<String>) {
+    if v.word_at("processor_type") == "ctov:modular_compat" && is_text(v.at("modid")) { out.push(v.word_at("modid")) }
+    when v {
+        JObject(ms) => { for m in ms { compat_mods(m.value, edit out) } }
+        JList(xs) => { for x in xs { compat_mods(x, edit out) } }
+        _ => {}
+    }
+}

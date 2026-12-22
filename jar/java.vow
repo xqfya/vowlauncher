@@ -1,0 +1,196 @@
+// What converted Java code runs on. An object is a number: its place in the
+// heap, with 0 for null. Nothing is freed until the program ends.
+
+record Obj { class: Int, ints: List<Int>, floats: List<Float>, text: String }
+record Heap {
+    objs: List<Obj>
+    /// Static fields, and which classes have been set up.
+    ints: List<Int>
+    floats: List<Float>
+    ready: List<Bool>
+    literals: Map<String, Int>
+}
+const STRING: Int = 1
+const BUILDER: Int = 2
+const ARRAY: Int = 3
+
+vow java_heap(ints: Int, floats: Int, classes: Int) -> Heap {
+    Heap { objs: [Obj { class: 0, ints: [], floats: [], text: "" }], ints: filled(ints, 0), floats: filled(floats, 0.0), ready: filled(classes, false), literals: new_map() }
+}
+vow new_object(h: edit Heap, class: Int, ints: Int, floats: Int) -> Int {
+    h.objs.push(Obj { class: class, ints: filled(ints, 0), floats: filled(floats, 0.0), text: "" })
+    h.objs.len() - 1
+}
+vow new_ints(h: edit Heap, n: Int) -> Int {
+    if n < 0 { panic("NegativeArraySizeException") }
+    h.new_object(ARRAY, n, 0)
+}
+vow new_floats(h: edit Heap, n: Int) -> Int {
+    if n < 0 { panic("NegativeArraySizeException") }
+    h.new_object(ARRAY, 0, n)
+}
+vow new_text(h: edit Heap, s: String) -> Int {
+    h.objs.push(Obj { class: STRING, ints: [], floats: [], text: s.clone() })
+    h.objs.len() - 1
+}
+/// The same text in the source is the same object, as in Java.
+vow literal(h: edit Heap, s: String) -> Int {
+    when h.literals.get(s) {
+        Some(i) => return i
+        None => {}
+    }
+    let i = h.new_text(s)
+    h.literals.insert(s.clone(), i)
+    i
+}
+vow real(o: Int) -> Int {
+    if o == 0 { panic("NullPointerException") }
+    o
+}
+vow class_of(h: Heap, o: Int) -> Int { h.objs[o].class }
+vow array_len(h: Heap, o: Int) -> Int { h.objs[real(o)].ints.len() + h.objs[o].floats.len() }
+vow copy_object(h: edit Heap, o: Int) -> Int {
+    let c = h.objs[real(o)].clone()
+    h.objs.push(c)
+    h.objs.len() - 1
+}
+vow array_copy(h: edit Heap, from: Int, a: Int, to: Int, b: Int, n: Int) {
+    if n < 0 || a < 0 || b < 0 || a + n > h.array_len(from) || b + n > h.array_len(to) { panic("ArrayIndexOutOfBoundsException") }
+    let whole = h.objs[from].ints.len() > 0
+    for k in 0..n {
+        let i = if from == to && a < b { n - 1 - k } else { k }
+        if whole {
+            let v = h.objs[from].ints[a + i]
+            h.objs[to].ints[b + i] = v
+        } else {
+            let v = h.objs[from].floats[a + i]
+            h.objs[to].floats[b + i] = v
+        }
+    }
+}
+
+/// Stands where the Java code used something that was not converted.
+vow needs(what: String) -> Int { panic("this needs {what}, which is not converted") }
+vow needs_float(what: String) -> Float { panic("this needs {what}, which is not converted") }
+
+// ---- numbers: `int` wraps at 32 bits and `long` at 64 ----
+
+vow i32(x: Int) -> Int { x as% I32 as Int }
+vow i16(x: Int) -> Int { x as% I16 as Int }
+vow i8(x: Int) -> Int { x as% I8 as Int }
+vow java_div(a: Int, b: Int) -> Int { if b == 0 { panic("ArithmeticException: / by zero") } else if b == -1 { 0 -% a } else { a / b } }
+vow java_rem(a: Int, b: Int) -> Int { if b == 0 { panic("ArithmeticException: / by zero") } else if b == -1 { 0 } else { a % b } }
+vow shift_left(a: Int, n: Int) -> Int { (a as% U64 << (n & 63)) as% Int }
+vow shift_zeros(a: Int, n: Int) -> Int { (a as% U64 >> (n & 63)) as% Int }
+vow java_cmp(a: Int, b: Int) -> Int { if a < b { -1 } else if a > b { 1 } else { 0 } }
+vow float_cmp(a: Float, b: Float, nan: Int) -> Int { if a < b { -1 } else if a > b { 1 } else if a == b { 0 } else { nan } }
+vow to_int(x: Float) -> Int { if x >= 2147483647.0 { 2147483647 } else if x <= -2147483648.0 { -2147483648 } else if x == x { x as Int } else { 0 } }
+vow to_long(x: Float) -> Int { if x >= 9223372036854775807.0 { 9223372036854775807 } else if x <= -9223372036854775808.0 { -9223372036854775807 - 1 } else if x == x { x as Int } else { 0 } }
+vow float_min(a: Float, b: Float) -> Float { if a != a || b != b { a + b } else if a < b { a } else { b } }
+vow float_max(a: Float, b: Float) -> Float { if a != a || b != b { a + b } else if a > b { a } else { b } }
+
+// ---- text ----
+
+/// Java counts text in 16-bit units.
+vow units(s: String) -> List<Int> {
+    var out: List<Int> = []
+    var i = 0
+    while i < s.len() {
+        let c = s[i] as Int
+        let n = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        var v = if n == 1 { c } else { c & (0x7F >> n) }
+        for k in 1..n { v = v << 6 | (s[i + k] as Int & 63) }
+        if v >= 0x10000 {
+            out.push(0xD800 + (v - 0x10000 >> 10))
+            out.push(0xDC00 + (v - 0x10000 & 1023))
+        } else {
+            out.push(v)
+        }
+        i += n
+    }
+    out
+}
+vow from_units(u: List<Int>) -> String {
+    var s = ""
+    var i = 0
+    while i < u.len() {
+        var v = u[i]
+        i += 1
+        if v >= 0xD800 && v < 0xDC00 && i < u.len() && u[i] >= 0xDC00 && u[i] < 0xE000 {
+            v = 0x10000 + (v - 0xD800) * 1024 + u[i] - 0xDC00
+            i += 1
+        }
+        if v < 0x80 {
+            s.push(v as U8)
+            continue
+        }
+        if v < 0x800 {
+            s.push((0xC0 | v >> 6) as U8)
+        } else {
+            if v < 0x10000 {
+                s.push((0xE0 | v >> 12) as U8)
+            } else {
+                s.push((0xF0 | v >> 18) as U8)
+                s.push((0x80 | (v >> 12 & 63)) as U8)
+            }
+            s.push((0x80 | (v >> 6 & 63)) as U8)
+        }
+        s.push((0x80 | (v & 63)) as U8)
+    }
+    s
+}
+vow text_length(h: Heap, o: Int) -> Int { units(h.objs[real(o)].text).len() }
+vow char_at(h: Heap, o: Int, i: Int) -> Int { units(h.objs[real(o)].text)[i] }
+vow substring(h: Heap, o: Int, from: Int, to: Int) -> String {
+    let u = units(h.objs[real(o)].text)
+    let end = if to < 0 { u.len() } else { to }
+    if from < 0 || from > end || end > u.len() { panic("StringIndexOutOfBoundsException") }
+    var part: List<Int> = []
+    for i in from..end { part.push(u[i]) }
+    from_units(part)
+}
+vow same_text(h: Heap, a: Int, b: Int) -> Int { if h.objs[b].class == STRING && h.objs[real(a)].text == h.objs[b].text { 1 } else { 0 } }
+vow text_hash(h: Heap, o: Int) -> Int {
+    var n = 0
+    for u in units(h.objs[real(o)].text) { n = i32(n * 31 + u) }
+    n
+}
+vow append(h: edit Heap, o: Int, s: String) { h.objs[real(o)].text += s }
+vow show_int(x: Int) -> String { "{x}" }
+vow show_bool(x: Int) -> String { if x != 0 { "true" } else { "false" } }
+vow show_char(x: Int) -> String { from_units([x]) }
+vow show_text(h: Heap, o: Int) -> String {
+    if o == 0 { return "null" }
+    if h.objs[o].class != STRING && h.objs[o].class != BUILDER { needs("toString of an object") }
+    h.objs[o].text.clone()
+}
+/// A `double` the way Java writes it: 1.0, 1.0E10, 1.0E-5.
+vow show_double(x: Float) -> String {
+    if x != x { return "NaN" }
+    let s = "{x}"
+    // Java always writes two digits here, though one would do.
+    if x != 0.0 && abs(x) < 1e-323 { return if x < 0.0 { "-4.9E-324" } else { "4.9E-324" } }
+    if s.contains("inf") { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    let minus = s.starts_with("-")
+    let parts = s.replace_all("-", if minus && !s.contains("e") { "" } else { "-" }).split("e")
+    var whole = parts[0].clone()
+    if whole.starts_with("-") { whole = whole.slice(1, whole.len()) }
+    let dot = whole.find(".", 0).unwrap_or(whole.len())
+    var digits = whole.replace_all(".", "")
+    // The value is 0.DIGITS times ten to the `power`.
+    var power = dot + if parts.len() > 1 { parse_int(parts[1].replace_all("+", "")).unwrap_or(0) } else { 0 }
+    var lead = 0
+    while lead < digits.len() - 1 && digits[lead] == '0' { lead += 1 }
+    digits = digits.slice(lead, digits.len())
+    power -= lead
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits = digits.slice(0, digits.len() - 1) }
+    let sign = if minus { "-" } else { "" }
+    if digits == "0" { return "{sign}0.0" }
+    if power > 7 || power < -2 {
+        let rest = if digits.len() > 1 { digits.slice(1, digits.len()) } else { "0" }
+        return "{sign}{digits.slice(0, 1)}.{rest}E{power - 1}"
+    }
+    if power <= 0 { return "{sign}0.{filled(-power, "0").join("")}{digits}" }
+    while digits.len() <= power { digits += "0" }
+    "{sign}{digits.slice(0, power)}.{digits.slice(power, digits.len())}"
+}

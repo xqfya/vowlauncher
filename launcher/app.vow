@@ -1,0 +1,941 @@
+// The window: five pages, and the background work they start.
+import "../lib/window.vow"
+import "core.vow"
+import "../jar/convert.vow"
+import "ui.vow"
+
+const ICON: String = embed("../assets/vow.png")
+
+record App {
+    root: String
+    /// The ordinary Minecraft folder. Only read.
+    minecraft: String
+    hosts: Hosts
+    sv: Services
+    set: Settings
+    page: String
+    notes: Channel<Note>
+    tasks: List<Task<Unit>>
+
+    account: Option<Account>
+    face: Int
+    code: Option<Code>
+    signing: Bool
+    approved: Bool
+    /// Whether the player asked for a different account.
+    other: Bool
+    renewing: Bool
+    /// When to look next whether the sign-in needs renewing.
+    look: Int
+    sign_stop: Channel<Int>
+    sign_error: String
+
+    busy: Bool
+    play_stop: Channel<Int>
+    step: String
+    done: Int
+    total: Int
+    play_error: String
+    crashed: Bool
+    process: Int
+
+    games: List<Game>
+    fabric: Bool
+    making: Bool
+    make_error: String
+
+    mods: List<Mod>
+    mods_of: String
+    wrong: List<String>
+    query: String
+    search: Int
+    searching: Bool
+    searched: String
+    hits: List<Hit>
+    index: Json
+    adding: String
+    mod_error: String
+    trouble: String
+
+    images: Map<String, Int>
+    tab: Int
+    local_mods: List<Mod>
+    best: String
+    copying: Bool
+    copy_note: String
+    converting: String
+    converted: Option<Check>
+    /// What became of its Java code.
+    source: String
+    converted_to: String
+}
+
+// ---- background work ----
+
+vow do_play(notes: Channel<Note>, stop: Channel<Int>, root: String, hosts: Hosts, sv: Services, a: Account, it: Instance, memory: Int, deep: Bool) uses Network, File, Env, Clock, Thread, Process {
+    notes.send(when install_and_start(notes, stop, root, hosts, sv, CLIENT_ID, a, it, memory, deep) { Ok(h) => Started(h), Err(e) => PlayFailed(e) })
+}
+const RENEW_LEFT: Int = 21600
+vow do_renew(notes: Channel<Note>, a: Account, sv: Services) uses Network, Thread, Clock {
+    notes.send(when renew_within(a, CLIENT_ID, sv, RENEW_LEFT) { Ok(b) => Renewed(b.clone()), Err(_) => RenewFailed })
+}
+vow do_sign_in(notes: Channel<Note>, stop: Channel<Int>, root: String, sv: Services) uses Network, Thread, Clock, File, Env {
+    when sign_in(notes, stop, CLIENT_ID, sv) {
+        Ok(a) => {
+            when save_account(root, a) { Ok(_) => {}, Err(e) => notes.send(Trouble(e)) }
+            notes.send(SignedIn(a))
+        }
+        Err(e) => notes.send(SignInFailed(e))
+    }
+}
+vow do_skin(notes: Channel<Note>, url: String) uses Network, Thread, Clock {
+    // Mojang writes http here; the same address works over HTTPS.
+    when get_url(url.replace_all("http://textures.minecraft.net", "https://textures.minecraft.net")) { Ok(png) => notes.send(Skin(png)), Err(_) => {} }
+}
+/// The list of versions, and on the first run a Fabric instance of the newest
+/// one that Fabric supports.
+vow do_games(notes: Channel<Note>, root: String, hosts: Hosts, first: Bool) uses Network, Thread, Clock, File, Env {
+    when game_list(root, hosts) {
+        Ok(games) => {
+            notes.send(Games(games.clone()))
+            if !first { return }
+            for i, g in games {
+                if i > 4 { break }
+                when make_instance(root, hosts, g.id, true, []) {
+                    Ok(it) => {
+                        notes.send(Made(it))
+                        return
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(e) => notes.send(MakeFailed(e))
+    }
+}
+vow do_make(notes: Channel<Note>, root: String, hosts: Hosts, game: String, fabric: Bool, taken: List<String>) uses Network, Thread, Clock, File, Env {
+    notes.send(when make_instance(root, hosts, game, fabric, taken) { Ok(i) => Made(i), Err(e) => MakeFailed(e) })
+}
+vow do_mods(notes: Channel<Note>, root: String, folder: String) uses Thread, File { notes.send(Mods(folder.clone(), read_mods("{root}/instances/{folder}"))) }
+vow do_search(notes: Channel<Note>, hosts: Hosts, n: Int, query: String, game: String) uses Network, Thread, Clock {
+    notes.send(when search_mods(hosts, query, game) { Ok(h) => Found(n, h), Err(e) => SearchFailed(n, e) })
+}
+vow do_add(notes: Channel<Note>, hosts: Hosts, folder: String, id: String, game: String) uses Network, Thread, Clock, File, Env {
+    notes.send(when add_mod(hosts, folder, id, game) { Ok(names) => ModAdded(names.join(", ")), Err(e) => ModFailed(e) })
+}
+
+vow do_icons(notes: Channel<Note>, urls: List<String>) uses Network, Thread {
+    for u in urls {
+        let r = request("GET", u, "", "")
+        if r.status == 200 { notes.send(Icon(u.clone(), r.body.clone())) }
+    }
+}
+vow do_local(notes: Channel<Note>, minecraft: String) uses Thread, File { notes.send(Local(read_mods(minecraft))) }
+vow do_copy(notes: Channel<Note>, from: String, to: String, mods: List<Mod>) uses Thread, File, Env {
+    notes.send(when copy_mods(from, to, mods) { Ok(n) => Copied(n), Err(e) => CopyFailed(e) })
+}
+/// A new instance for `game` with the Minecraft folder's mods in it.
+vow do_adopt(notes: Channel<Note>, root: String, hosts: Hosts, game: String, taken: List<String>, from: String, mods: List<Mod>) uses Network, Thread, Clock, File, Env {
+    when make_instance(root, hosts, game, true, taken) {
+        Ok(it) => {
+            notes.send(when copy_mods(from, "{root}/instances/{it.folder}", mods) { Ok(n) => Copied(n), Err(e) => CopyFailed(e) })
+            notes.send(Made(it))
+        }
+        Err(e) => notes.send(CopyFailed(e))
+    }
+}
+/// Converts a mod the way Horizon does, with its Java code as Vow source beside.
+vow do_convert(notes: Channel<Note>, name: String, jar: String, to: String) uses Thread, File, Env {
+    when read_file(jar) {
+        Ok(data) => when take port_jar(data, "{name}.jar", to) {
+            Ok(c) => {
+                let code = when convert_jar(data, "{to}/code") { Ok(t) => "Its Java code is in the code folder as Vow source: {t.summary()}", Err(_) => "It has no Java code of its own to translate." }
+                notes.send(Converted(c, code, to.clone()))
+            }
+            Err(e) => notes.send(ConvertFailed("{name}: {e}"))
+        }
+        Err(e) => notes.send(ConvertFailed(e))
+    }
+}
+
+// ---- state ----
+
+vow uuid_of(a: Option<Account>) -> String { when a { Some(a) => a.uuid.clone(), None => "" } }
+
+/// Names that new instances must not take. Folders of removed ones stay.
+vow taken_names(app: App) -> List<String> uses File {
+    var taken = app.set.instances.map(|i| i.folder.clone())
+    for n in list_dir("{app.root}/instances") { taken.push(n.replace_all("/", "")) }
+    taken
+}
+/// Loads the pictures of some mods, and lets go of their bytes.
+vow load_icons(app: edit App, mods: edit List<Mod>) uses Window {
+    for m in edit mods {
+        let data = replace(edit m.icon, "")
+        let key = "mod {m.id} {m.version}"
+        if data != "" && !app.images.contains(key) { app.images.insert(key, load_image(data, 48)) }
+    }
+}
+vow pick_best(app: edit App) { app.best = best_game(app.local_mods, app.games) }
+
+vow current(app: App) -> Option<Instance> { if app.set.selected < app.set.instances.len() { Some(app.set.instances[app.set.selected].clone()) } else { None } }
+vow keep(app: edit App) uses File, Env { when save_settings(app.root, app.set) { Ok(_) => {}, Err(e) => app.trouble = e } }
+
+vow refresh_mods(app: edit App) uses Thread, File {
+    when app.current() {
+        Some(it) => {
+            if app.mods_of != it.folder {
+                app.mods.clear()
+                app.wrong.clear()
+                app.hits.clear()
+                app.searched = "\n"
+            }
+            app.mods_of = it.folder.clone()
+            app.index = mod_index("{app.root}/instances/{it.folder}")
+            app.tasks.push(spawn do_mods(app.notes.clone(), app.root.clone(), it.folder.clone()))
+        }
+        None => {}
+    }
+}
+vow choose(app: edit App, i: Int) uses Thread, File, Env {
+    app.set.selected = i
+    app.play_error = ""
+    app.crashed = false
+    app.mod_error = ""
+    app.keep()
+    app.refresh_mods()
+}
+vow start_search(app: edit App) uses Thread, Network, Clock {
+    when app.current() {
+        Some(it) => {
+            app.search += 1
+            app.searching = true
+            app.searched = app.query.clone()
+            app.mod_error = ""
+            app.tasks.push(spawn do_search(app.notes.clone(), app.hosts.clone(), app.search, app.query.clone(), it.game.clone()))
+        }
+        None => {}
+    }
+}
+/// Renews the sign-in once less than six hours are left, so that Play need not wait.
+vow keep_signed_in(app: edit App) uses Thread, Network, Clock {
+    let now = now_unix()
+    if now < app.look || app.renewing || app.busy || app.signing { return }
+    app.look = now + 300
+    when app.account.clone() {
+        Some(a) => if a.expires - now < RENEW_LEFT {
+            app.renewing = true
+            app.tasks.push(spawn do_renew(app.notes.clone(), a, app.sv.clone()))
+        }
+        None => {}
+    }
+}
+vow start_sign_in(app: edit App) uses Thread, Network, Clock, File, Env {
+    app.sign_stop = channel(1)
+    app.signing = true
+    app.approved = false
+    app.other = false
+    app.sign_error = ""
+    app.code = None
+    app.tasks.push(spawn do_sign_in(app.notes.clone(), app.sign_stop.clone(), app.root.clone(), app.sv.clone()))
+}
+vow play(app: edit App, deep: Bool) uses Thread, Network, File, Env, Clock, Process {
+    when app.current() {
+        Some(it) => when app.account.clone() {
+            Some(a) => {
+                app.play_stop = channel(1)
+                app.busy = true
+                app.play_error = ""
+                app.crashed = false
+                app.step = "Starting"
+                app.done = 0
+                app.total = 0
+                app.tasks.push(spawn do_play(app.notes.clone(), app.play_stop.clone(), app.root.clone(), app.hosts.clone(), app.sv.clone(), a, it, app.set.memory, deep))
+            }
+            None => app.page = "Account"
+        }
+        None => app.page = "Versions"
+    }
+}
+vow take_note(app: edit App, n: take Note) uses Thread, File, Env, Window, Network, Clock, Process {
+    when take n {
+        Step(s) => {
+            app.step = s
+            app.done = 0
+            app.total = 0
+        }
+        Progress(d, t) => {
+            app.done = d
+            app.total = t
+        }
+        ShowCode(c) => {
+            // The tests' servers have no page to open.
+            if app.sv.microsoft.starts_with("https://") {
+                copy_text(c.code)
+                if !open_page(c.link()) { app.sign_error = "Could not open the browser. Go to {c.page} yourself." }
+            }
+            app.code = Some(c)
+        }
+        Approved => app.approved = true
+        Renewed(a) => {
+            app.renewing = false
+            // Not if the player signed out or changed account meanwhile.
+            if app.account.clone().uuid_of() == a.uuid {
+                when save_account(app.root, a) { Ok(_) => {}, Err(e) => app.trouble = e.clone() }
+                app.account = Some(a)
+            }
+        }
+        // Play asks again, and says what is wrong.
+        RenewFailed => app.renewing = false
+        SignedIn(a) => {
+            if a.skin != "" { app.tasks.push(spawn do_skin(app.notes.clone(), a.skin.clone())) }
+            app.account = Some(a)
+            app.signing = false
+            app.code = None
+        }
+        SignInFailed(e) => {
+            app.signing = false
+            app.code = None
+            app.sign_error = e
+        }
+        Skin(png) => app.face = load_image(png, 0)
+        Games(g) => {
+            app.games = g
+            app.pick_best()
+        }
+        Icon(url, data) => app.images.insert(url, load_image(data, 48))
+        Local(m) => {
+            var mods = m
+            app.load_icons(edit mods)
+            app.local_mods = mods
+            app.pick_best()
+        }
+        Copied(n) => {
+            app.copying = false
+            app.copy_note = if n == 0 { "They were all there already." } else { "Copied {count_text(n, "mod")}. The originals stay where they are." }
+            app.refresh_mods()
+        }
+        CopyFailed(e) => {
+            app.copying = false
+            app.trouble = e
+        }
+        Converted(c, code, to) => {
+            app.converting = ""
+            app.converted = Some(c)
+            app.source = code
+            app.converted_to = to
+        }
+        ConvertFailed(e) => {
+            app.converting = ""
+            app.trouble = e
+        }
+        Found(i, h) => if i == app.search {
+            var parts: List<List<String>> = [[], [], [], []]
+            for k, x in h { if x.icon != "" && !app.images.contains(x.icon) { parts[k % 4].push(x.icon.clone()) } }
+            for p in parts { app.tasks.push(spawn do_icons(app.notes.clone(), p.clone())) }
+            app.hits = h
+            app.searching = false
+        }
+        SearchFailed(i, e) => if i == app.search {
+            app.mod_error = e
+            app.searching = false
+        }
+        Mods(folder, m) => if folder == app.mods_of {
+            app.wrong = when app.current() { Some(it) => if it.loader == "" { [] } else { problems(m, it.game, it.loader) }, None => [] }
+            var mods = m
+            app.load_icons(edit mods)
+            app.mods = mods
+        }
+        ModAdded(_) => {
+            app.adding = ""
+            app.refresh_mods()
+        }
+        ModFailed(e) => {
+            app.adding = ""
+            app.mod_error = e
+            app.refresh_mods()
+        }
+        Made(it) => {
+            app.making = false
+            app.set.instances.push(it)
+            let last = app.set.instances.len() - 1
+            app.choose(last)
+        }
+        MakeFailed(e) => {
+            app.making = false
+            app.make_error = e
+        }
+        Started(h) => {
+            app.busy = false
+            app.process = h
+        }
+        PlayFailed(e) => {
+            app.busy = false
+            app.play_error = e
+        }
+        Trouble(e) => app.trouble = e
+    }
+}
+
+// ---- pages ----
+
+const LEFT: Int = 208
+
+vow open_folder(path: String) uses Process { shell_open(path.replace_all("/", "\\")) }
+
+vow sidebar(ui: edit Ui, app: edit App) uses Window {
+    draw_rect(0, 0, LEFT, ui.h, 0, SIDE)
+    check_mark(14, 16, 44, AMBER, 0xFFFFFFFF)
+    title("Vow Launcher", 62, 21, 136, 17, TEXT)
+    for i, p in ["Play", "Mods", "Versions", "Settings"] {
+        let y = 92 + i * 48
+        let on = app.page == p
+        let hot = ui.over(12, y, LEFT - 24, 42)
+        let hit = ui.used("nav {p}", 12, y, LEFT - 24, 42)
+        draw_rect(12, y, LEFT - 24, 42, 8, if on { LINE } else if hot { CARD } else { SIDE })
+        nav_icon(p, 26, y + 11, if on { AMBER } else { DIM })
+        title(p, 58, y + 6, 130, 15, if on { TEXT } else { DIM })
+        if hit { app.page = p.clone() }
+    }
+    // The account, always in the same corner.
+    let y = ui.h - 70
+    let hot = ui.over(12, y, LEFT - 24, 58)
+    let hit = ui.used("nav Account", 12, y, LEFT - 24, 58)
+    draw_rect(12, y, LEFT - 24, 58, 10, if app.page == "Account" { LINE } else if hot { 0xFF2B3160 } else { CARD })
+    when app.account.clone() {
+        Some(a) => {
+            face(app.face, 22, y + 11, 36, a.name)
+            title(a.name, 70, y + 14, LEFT - 90, 14, TEXT)
+        }
+        None => {
+            draw_rect(33, y + 14, 14, 14, 7, DIM)
+            draw_rect(27, y + 31, 26, 13, 6, DIM)
+            title("Sign in", 70, y + 14, LEFT - 90, 14, TEXT)
+        }
+    }
+    if hit { app.page = "Account" }
+}
+/// The player's head: the face, then the hat layer over it.
+vow face(image: Int, x: Int, y: Int, size: Int, name: String) uses Window {
+    if image == 0 {
+        letter(name, x, y, size, 0xFF4A5394)
+        return
+    }
+    draw_image(image, x, y, size, size, 8, 8, 8, 8)
+    draw_image(image, x, y, size, size, 40, 8, 8, 8)
+}
+vow letter(name: String, x: Int, y: Int, size: Int, color: Int) uses Window {
+    draw_rect(x, y, size, size, 8, color)
+    var end = min(1, name.len())
+    while end < name.len() && name[end] >= 0x80 && name[end] < 0xC0 { end += 1 }
+    // Dark letters on light colours, so that they can always be read.
+    let light = (color >> 16 & 255) * 3 + (color >> 8 & 255) * 6 + (color & 255) > 1500
+    draw_text_raw(name.slice(0, end), x, y - 1, size, size, size / 2, true, 1, false, if light { INK } else { 0xFFFFFFFF })
+}
+/// A mod's picture, or its first letter while there is none.
+vow picture(app: App, key: String, name: String, color: Int, x: Int, y: Int) uses Window {
+    let image = app.images.get(key).unwrap_or(0)
+    if image != 0 { draw_icon(image, x, y, 44, 8) } else { letter(name, x, y, 44, color) }
+}
+
+vow play_page(ui: edit Ui, app: edit App) uses Window, Thread, Process, File, Network, Clock, Env {
+    let hero = ui.h - 178
+    scenery(LEFT, 0, ui.w - LEFT, hero)
+    let x = LEFT + 32
+    let w = ui.w - x - 32
+    let half = min(w, 520)
+    let it = when app.current() {
+        Some(i) => i
+        None => {
+            title("Setting up your first version", x, hero - 170, w, 32, TEXT)
+            paragraph(if app.make_error != "" { app.make_error.clone() } else { "Looking up the newest Minecraft that Fabric supports." }, x, hero - 100, half, 80, 15, if app.make_error != "" { RED } else { TEXT })
+            return
+        }
+    }
+    var on = 0
+    for m in app.mods { if m.enabled { on += 1 } }
+    title(it.name, x, hero - 214, w, 44, 0xFFFFFFFF)
+    label(if it.loader == "" { "Without mods" } else { "Fabric Loader {it.loader}, {count_text(on, "mod")} on" }, x, hero - 130, w, 15, 0xFFE4E6F7)
+
+    let y = hero - 88
+    let running = app.process != 0
+    if app.busy {
+        draw_rect(x - 12, y - 8, half + 24, 84, 12, 0xF01B1F3B)
+        title(app.step, x + 4, y - 2, half - 130, 15, TEXT)
+        if app.total > 0 { draw_text_raw("{app.done >> 20} of {app.total >> 20} MB", x, y - 2, half - 4, 30, 14, false, 2, false, DIM) }
+        let bar = if app.total > 0 { half - 112 } else { half - 8 }
+        draw_rect(x + 4, y + 46, bar, 10, 5, LINE)
+        if app.total > 0 {
+            draw_rect(x + 4, y + 46, max(10, bar * app.done / app.total), 10, 5, AMBER)
+            if ui.button("stop", "Stop", x + half - 92, y + 34, 88, 34, 0) { app.play_stop.send_once() }
+        }
+    } else if !is_some(app.account) {
+        if ui.button("signin", "Sign in to play", x, y, 230, 58, 1) { app.page = "Account" }
+    } else {
+        if ui.button("play", if running { "Minecraft is running" } else { "Play" }, x, y, 230, 58, if running { 3 } else { 1 }) { app.play(false) }
+        if !running && ui.button("check", "Check files", x + 246, y + 10, 116, 38, 0) { app.play(true) }
+    }
+
+    // One message at a time, the worst first.
+    if app.play_error != "" {
+        draw_rect(x - 12, 20, min(w + 12, 620), 104, 12, 0xF01B1F3B)
+        draw_rect(x - 12, 32, 4, 80, 2, RED)
+        paragraph(app.play_error, x + 8, 32, min(w, 600) - 24, 46, 15, TEXT)
+        if app.crashed && ui.button("log", "Open the log", x + 8, 80, 120, 34, 0) { open_folder("{app.root}/instances/{it.folder}/launch.log") }
+    } else if app.wrong.len() > 0 && !running && !app.busy {
+        draw_rect(x - 12, 20, min(w + 12, 620), 82, 12, 0xF01B1F3B)
+        draw_rect(x - 12, 32, 4, 58, 2, AMBER)
+        title("Your mods may not load", x + 8, 24, min(w, 600) - 150, 15, TEXT)
+        label(app.wrong[0], x + 8, 56, min(w, 600) - 140, 14, DIM)
+        if ui.button("see", "See mods", x + min(w, 600) - 112, 42, 100, 36, 0) {
+            app.page = "Mods"
+            app.tab = 0
+        }
+    }
+
+    // The versions, to switch between them.
+    title("Your versions", x, hero + 10, 300, 15, TEXT)
+    let fit = max(1, (w + 14) / 214)
+    let offer = app.best != "" && !app.set.instances.any(|i| i.game == app.best && i.loader != "")
+    let room = if offer { max(1, fit - 1) } else { fit }
+    // Keep the selected one in view.
+    let first = max(0, app.set.selected - room + 1)
+    var pick = -1
+    for i, v in app.set.instances {
+        if i < first || i >= first + room { continue }
+        let cx = x + (i - first) * 214
+        let chosen = i == app.set.selected
+        let hot = ui.over(cx, hero + 50, 200, 100)
+        if ui.used("card {i}", cx, hero + 50, 200, 100) { pick = i }
+        draw_rect(cx, hero + 50, 200, 100, 12, if chosen { AMBER } else if hot { LINE } else { CARD })
+        draw_rect(cx + 2, hero + 52, 196, 96, 10, if hot { 0xFF2B3160 } else { CARD })
+        title(v.name, cx + 16, hero + 62, 170, 16, TEXT)
+        label(if v.loader == "" { "No mod loader" } else { "Fabric Loader {v.loader}" }, cx + 16, hero + 92, 170, 13, DIM)
+        if chosen { label("Selected", cx + 16, hero + 114, 170, 13, AMBER) }
+    }
+    if pick >= 0 && !app.busy { app.choose(pick) }
+    if offer && fit > 1 {
+        let cx = x + min(room, app.set.instances.len()) * 214
+        draw_rect(cx, hero + 50, 200, 100, 12, CARD)
+        var n = 0
+        for m in app.local_mods { if for_game(m, app.best) { n += 1 } }
+        title("{count_text(n, "mod")} found", cx + 16, hero + 56, 170, 15, TEXT)
+        label("In your Minecraft folder", cx + 16, hero + 80, 170, 13, DIM)
+        if ui.button("offer", "See them", cx + 14, hero + 110, 96, 30, 0) {
+            app.page = "Mods"
+            app.tab = 2
+        }
+    }
+}
+/// Sends without waiting if one is there already.
+vow send_once(c: Channel<Int>) uses Thread {
+    c.try_receive()
+    c.send(1)
+}
+
+vow store_tab(ui: edit Ui, app: edit App, it: Instance, x: Int, w: Int) uses Window, Thread, File, Network, Clock, Env {
+    var y = 164
+    if app.searched == "\n" { app.start_search() }
+    if ui.text_field("query", edit app.query, "Search Modrinth", x, y, w - 112) || ui.button("search", "Search", x + w - 100, y, 100, 38, 0) { app.start_search() }
+    y += 52
+    if app.mod_error != "" {
+        paragraph(app.mod_error, x, y, w, 40, 14, RED)
+        y += 44
+    }
+    if app.hits.len() == 0 { label(if app.searching { "Searching" } else if app.mod_error == "" { "No mods for Minecraft {it.game} match that." } else { "" }, x, y, w, 15, DIM) }
+    let at = ui.scroll_start("store", x - 4, y, w + 14, ui.h - y, app.hits.len() * 76 + 16)
+    var want = ""
+    for i, h in app.hits {
+        let ry = y + 4 + i * 76 - at
+        if ry < y - 80 || ry > ui.h { continue }
+        draw_rect(x, ry, w, 68, 10, CARD)
+        picture(app, h.icon, h.title, 0xFF000000 | h.color, x + 12, ry + 12)
+        title(h.title, x + 70, ry + 7, w - 330, 15, TEXT)
+        draw_text_raw("{big_number(h.downloads)} downloads", x + w - 270, ry + 7, 140, 30, 13, false, 2, false, DIM)
+        label(h.about.replace_all("\n", " "), x + 70, ry + 34, w - 200, 13, DIM)
+        let have = app.index.text_at(h.id) != "" && app.mods.any(|m| m.file.starts_with(app.index.text_at(h.id))) || app.mods.any(|m| same_name(m.name, h.title))
+        let text = if app.adding == h.id { "Installing" } else if have { "Installed" } else { "Install" }
+        if ui.button("add {h.id}", text, x + w - 116, ry + 16, 104, 36, if app.adding != "" || have { 3 } else { 0 }) { want = h.id.clone() }
+    }
+    ui.scroll_end()
+    if want != "" {
+        app.adding = want.clone()
+        app.mod_error = ""
+        app.tasks.push(spawn do_add(app.notes.clone(), app.hosts.clone(), "{app.root}/instances/{it.folder}", want, it.game.clone()))
+    }
+}
+
+/// Mods in the ordinary Minecraft folder, to copy into this launcher.
+vow local_tab(ui: edit Ui, app: edit App, it: Instance, x: Int, w: Int) uses Window, Thread, File, Env, Network, Clock, Process {
+    if app.local_mods.len() == 0 {
+        paragraph("There are no mods in {app.minecraft}/mods.", x, 164, w, 50, 15, DIM)
+        return
+    }
+    let here = it.loader != "" && (app.best == "" || it.game == app.best)
+    let game = if here { it.game.clone() } else { app.best.clone() }
+    let all = app.local_mods.filter(|m| for_game(m, game) && m.enabled)
+    draw_rect(x, 160, w, 92, 12, CARD)
+    title("{all.len()} of {count_text(app.local_mods.len(), "mod")} work with Minecraft {game}", x + 18, 168, w - 300, 16, TEXT)
+    label(if app.copy_note != "" { app.copy_note.clone() } else if here { "They are copied, so your Minecraft folder stays as it is." } else { "{it.name} cannot use them, so they get a version of their own." }, x + 18, 200, w - 300, 14, DIM)
+    let done = here && all.all(|m| has_mod(app.mods, m.id))
+    let text = if app.copying { "Copying" } else if done { "All added" } else if here { "Add all of them" } else { "Make a {game} version" }
+    if ui.button("all", text, x + w - 236, 184, 220, 44, if app.copying || app.busy || done { 3 } else { 1 }) {
+        app.copying = true
+        app.copy_note = ""
+        if here {
+            app.tasks.push(spawn do_copy(app.notes.clone(), app.minecraft.clone(), "{app.root}/instances/{it.folder}", all))
+        } else {
+            app.tasks.push(spawn do_adopt(app.notes.clone(), app.root.clone(), app.hosts.clone(), game, app.taken_names(), app.minecraft.clone(), all))
+        }
+    }
+    let y = 262
+    let at = ui.scroll_start("local", x - 4, y, w + 14, ui.h - y, app.local_mods.len() * 72 + 16)
+    var one = -1
+    for i, m in app.local_mods {
+        let ry = y + 4 + i * 72 - at
+        if ry < y - 72 || ry > ui.h { continue }
+        draw_rect(x, ry, w, 64, 10, CARD)
+        picture(app, "mod {m.id} {m.version}", m.name, 0xFF4A5394, x + 12, ry + 10)
+        let fit = for_game(m, it.game) && it.loader != ""
+        title(m.name, x + 70, ry + 5, w - 220, 15, if fit { TEXT } else { DIM })
+        label(if m.note != "" { m.note.clone() } else if !fit { "Not for {it.name}" } else { m.version.clone() }, x + 70, ry + 31, w - 220, 13, DIM)
+        let have = m.id != "" && has_mod(app.mods, m.id)
+        if fit || have { if ui.button("copy {m.file}", if have { "Added" } else { "Add" }, x + w - 104, ry + 14, 92, 36, if have || app.copying { 3 } else { 0 }) { one = i } }
+    }
+    ui.scroll_end()
+    if one >= 0 {
+        app.copying = true
+        app.copy_note = ""
+        app.tasks.push(spawn do_copy(app.notes.clone(), app.minecraft.clone(), "{app.root}/instances/{it.folder}", [app.local_mods[one].clone()]))
+    }
+}
+
+vow installed_tab(ui: edit Ui, app: edit App, it: Instance, x: Int, w: Int) uses Window, Thread, File, Process, Env {
+    let folder = "{app.root}/instances/{it.folder}"
+    var y = 164
+    if ui.button("folder", "Open folder", x + w - 116, 108, 116, 38, 0) { open_folder("{folder}/mods") }
+    if ui.button("reload", "Refresh", x + w - 214, 108, 90, 38, 0) { app.refresh_mods() }
+    var closed = false
+    when app.converted {
+        Some(c) => {
+            draw_rect(x, y - 4, w, 196, 12, CARD)
+            let color = if c.verdict == "works" { GREEN } else if c.verdict == "partly" { AMBER } else { RED }
+            draw_rect(x, y + 8, 4, 172, 2, color)
+            title(if c.name == "" { c.id.clone() } else { c.name.clone() }, x + 18, y + 4, w - 170, 16, TEXT)
+            label("In Horizon: {verdict_name(c)}", x + 18, y + 32, w - 170, 14, color)
+            paragraph(if c.verdict == "no" { c.summary.clone() } else { "Carried over: {c.ports.join(", ")}." }, x + 18, y + 58, w - 170, 42, 14, TEXT)
+            paragraph(if c.skipped.len() == 0 || c.verdict == "no" { app.source.clone() } else { "Left out: {c.skipped.join(", ")}." }, x + 18, y + 102, w - 36, 42, 14, DIM)
+            label("Minecraft cannot load the converted mod, so keep using the jar there.", x + 18, y + 156, w - 36, 13, DIM)
+            if ui.button("see vow", "Open folder", x + w - 132, y + 6, 116, 36, 0) { open_folder(app.converted_to) }
+            if ui.button("hide vow", "Close", x + w - 132, y + 50, 116, 36, 2) { closed = true }
+            y += 204
+        }
+        None => {}
+    }
+    if closed { app.converted = None }
+    for i, p in app.wrong {
+        if i > 2 { break }
+        label(if i == 2 && app.wrong.len() > 3 { "And {app.wrong.len() - 2} more problems." } else { p.clone() }, x, y, w, 14, RED)
+        y += 28
+    }
+    if app.mods.len() == 0 {
+        paragraph("No mods yet. Find some under Get mods, or bring in the ones you have under From Minecraft.", x, y, min(w, 560), 60, 15, DIM)
+        return
+    }
+    let at = ui.scroll_start("mine", x - 4, y, w + 14, ui.h - y, app.mods.len() * 72 + 16)
+    var flip = ""
+    var turn = ""
+    for i, m in app.mods {
+        let ry = y + 4 + i * 72 - at
+        if ry < y - 72 || ry > ui.h { continue }
+        draw_rect(x, ry, w, 64, 10, CARD)
+        picture(app, "mod {m.id} {m.version}", m.name, 0xFF4A5394, x + 12, ry + 10)
+        title(m.name, x + 70, ry + 5, w - 290, 15, if m.enabled { TEXT } else { DIM })
+        label(if m.note != "" { m.note.clone() } else { m.version.clone() }, x + 70, ry + 31, w - 290, 13, if m.note != "" { RED } else { DIM })
+        if ui.button("vow {m.file}", if app.converting == m.file { "Converting" } else { "Convert" }, x + w - 206, ry + 14, 126, 36, if app.converting != "" { 3 } else { 0 }) { turn = m.file.clone() }
+        if ui.toggle("mod {m.file}", m.enabled, x + w - 60, ry + 20) { flip = m.file.clone() }
+    }
+    ui.scroll_end()
+    if turn != "" {
+        app.converting = turn.clone()
+        app.converted = None
+        let name = turn.replace_all(".disabled", "").replace_all(".jar", "")
+        app.tasks.push(spawn do_convert(app.notes.clone(), name.clone(), "{folder}/mods/{turn}", "{folder}/converted/{name}"))
+    }
+    if flip != "" {
+        let to = if flip.ends_with(".disabled") { flip.slice(0, flip.len() - 9) } else { "{flip}.disabled" }
+        if !move_file("{folder}/mods/{flip}", "{folder}/mods/{to}") { app.trouble = "Windows would not rename {flip}. Is the game running?" }
+        app.refresh_mods()
+    }
+}
+
+vow mods_page(ui: edit Ui, app: edit App) uses Window, Thread, File, Process, Network, Clock, Env {
+    let x = LEFT + 32
+    let w = ui.w - x - 32
+    title("Mods", x, 24, 300, 26, TEXT)
+    let it = when app.current() {
+        Some(i) => i
+        None => {
+            label("Add a version first.", x, 80, w, 15, DIM)
+            return
+        }
+    }
+    label("For {it.name}", x, 66, w, 14, DIM)
+    for i, name in ["Installed", "Get mods", "From Minecraft"] {
+        if ui.button("tab {i}", name, x + i * 128, 108, 120, 38, if app.tab == i { 0 } else { 2 }) {
+            app.tab = i
+            app.copy_note = ""
+        }
+    }
+    if app.tab == 2 {
+        ui.local_tab(edit app, it, x, w)
+    } else if it.loader == "" {
+        paragraph("This version runs without Fabric, so it cannot load mods. Add one with Fabric on the Versions page.", x, 170, min(w, 560), 60, 15, DIM)
+    } else if app.tab == 1 {
+        ui.store_tab(edit app, it, x, w)
+    } else {
+        ui.installed_tab(edit app, it, x, w)
+    }
+}
+
+vow versions_page(ui: edit Ui, app: edit App) uses Window, Thread, File, Env, Process, Network, Clock {
+    let x = LEFT + 32
+    let w = ui.w - x - 32
+    let left = w * 3 / 5
+    let rx = x + left + 28
+    let rw = w - left - 28
+    title("Versions", x, 24, 300, 26, TEXT)
+    label("Each one has its own mods and worlds.", x, 66, left, 14, DIM)
+    let at = ui.scroll_start("mine versions", x - 4, 108, left + 10, ui.h - 108, app.set.instances.len() * 116 + 16)
+    var pick = -1
+    var drop = -1
+    for i, it in app.set.instances {
+        let y = 112 + i * 116 - at
+        if y < 0 || y > ui.h { continue }
+        let on = i == app.set.selected
+        draw_rect(x, y, left, 106, 12, if on { AMBER } else { CARD })
+        if on { draw_rect(x + 2, y + 2, left - 4, 102, 10, CARD) }
+        title(it.name, x + 18, y + 8, left - 36, 17, TEXT)
+        label(if it.loader == "" { "No mod loader" } else { "Fabric Loader {it.loader}" }, x + 18, y + 34, left - 36, 13, DIM)
+        if ui.button("use {i}", if on { "Selected" } else { "Select" }, x + 16, y + 64, 88, 30, if on || app.busy { 3 } else { 0 }) { pick = i }
+        if ui.button("open {i}", "Open folder", x + 112, y + 64, 100, 30, 0) { open_folder("{app.root}/instances/{it.folder}") }
+        if ui.button("drop {i}", if left > 370 { "Remove from list" } else { "Remove" }, x + 220, y + 64, if left > 370 { 130 } else { 84 }, 30, if app.busy || app.process != 0 { 3 } else { 0 }) { drop = i }
+    }
+    ui.scroll_end()
+    if pick >= 0 { app.choose(pick) }
+    if drop >= 0 {
+        app.set.instances.remove(drop)
+        let s = if app.set.selected > drop { app.set.selected - 1 } else { app.set.selected }
+        app.choose(max(0, min(s, app.set.instances.len() - 1)))
+        app.trouble = "Removed from the list. Its mods and worlds are still in the launcher's folder."
+    }
+
+    title("Add a version", rx, 62, rw, 16, TEXT)
+    if ui.toggle("fabric", app.fabric, rx, 110) { app.fabric = !app.fabric }
+    label("With Fabric", rx + 56, 108, rw - 56, 14, TEXT)
+    var y = 150
+    if app.make_error != "" {
+        paragraph(app.make_error, rx, y, rw, 60, 13, RED)
+        y += 62
+    }
+    if app.games.len() == 0 { label(if app.make_error == "" { "Loading the list" } else { "" }, rx, y, rw, 14, DIM) }
+    let ga = ui.scroll_start("games", rx - 4, y, rw + 14, ui.h - y, app.games.len() * 48 + 16)
+    var make = ""
+    for i, g in app.games {
+        let ry = y + 4 + i * 48 - ga
+        if ry < y - 48 || ry > ui.h { continue }
+        draw_rect(rx, ry, rw, 42, 8, CARD)
+        title(g.id, rx + 14, ry + 7, rw - 90, 14, TEXT)
+        if ui.button("make {g.id}", "Add", rx + rw - 68, ry + 6, 60, 30, if app.making || app.busy { 3 } else { 0 }) { make = g.id.clone() }
+    }
+    ui.scroll_end()
+    if make != "" {
+        app.making = true
+        app.make_error = ""
+        app.tasks.push(spawn do_make(app.notes.clone(), app.root.clone(), app.hosts.clone(), make, app.fabric, app.taken_names()))
+    }
+}
+
+vow account_page(ui: edit Ui, app: edit App) uses Window, Thread, File, Env, Process, Network, Clock {
+    let x = LEFT + 32
+    let w = min(ui.w - x - 32, 620)
+    title("Account", x, 24, 300, 26, TEXT)
+    when app.account.clone() {
+        Some(a) => {
+            draw_rect(x, 92, w, 200, 14, CARD)
+            face(app.face, x + 24, 116, 96, a.name)
+            title(a.name, x + 144, 118, w - 160, 28, TEXT)
+            label("Owns Minecraft: Java Edition", x + 144, 166, w - 160, 14, GREEN)
+            label("Your sign-in is encrypted and stays on this computer.", x + 24, 230, w - 170, 14, DIM)
+            if ui.button("out", "Sign out", x + w - 126, 232, 104, 38, if app.busy { 3 } else { 0 }) {
+                app.account = None
+                app.face = 0
+                app.play_error = ""
+                if !remove_file("{app.root}/account.dat") && file_exists("{app.root}/account.dat") { app.trouble = "Could not delete the saved sign-in." }
+            }
+            return
+        }
+        None => {}
+    }
+    draw_rect(x, 92, w, 300, 14, CARD)
+    when app.code.clone() {
+        Some(c) => {
+            title(if app.approved { "Signing you in" } else { "Confirm this code in your browser" }, x + 28, 108, w - 56, 18, TEXT)
+            draw_rect(x + 28, 156, w - 56, 104, 12, BACK)
+            draw_text_raw(c.code, x + 28, 154, w - 56, 104, 46, true, 1, false, AMBER)
+            if app.approved {
+                label("Checking with Xbox and Minecraft that the account owns the game.", x + 28, 284, w - 56, 14, DIM)
+                return
+            }
+            if ui.button("go", "Open the page again", x + 28, 278, 200, 44, 1) {
+                copy_text(c.code)
+                if !open_page(c.link()) { app.sign_error = "Could not open the browser. Go to {c.page} yourself." }
+            }
+            if ui.button("other", "Use a different account", x + 238, 278, 200, 44, 0) {
+                copy_text(c.code)
+                app.other = open_page(LOGOUT)
+            }
+            if ui.button("cancel", "Cancel", x + 448, 278, 90, 44, 0) { app.sign_stop.send_once() }
+            label(if app.sign_error != "" { app.sign_error.clone() } else { if app.other { "Once the browser says you are signed out, press Open the page again." } else { "The page is open in your browser with the code filled in. The code is copied too." } }, x + 28, 336, w - 56, 14, if app.sign_error != "" { RED } else { DIM })
+            return
+        }
+        None => {}
+    }
+    title("Sign in to play", x + 28, 112, w - 56, 24, TEXT)
+    paragraph("Use the Microsoft account that owns Minecraft: Java Edition. You type your password on Microsoft's own page, never here.", x + 28, 168, w - 56, 48, 15, DIM)
+    if ui.button("begin", if app.signing { "Asking Microsoft for a code" } else { "Sign in with Microsoft" }, x + 28, 230, 270, 50, if app.signing { 3 } else { 1 }) { app.start_sign_in() }
+    if app.sign_error != "" { paragraph(app.sign_error, x + 28, 298, w - 56, 84, 14, RED) }
+}
+
+vow settings_page(ui: edit Ui, app: edit App) uses Window, File, Env, Process {
+    let x = LEFT + 32
+    let w = min(ui.w - x - 32, 620)
+    title("Settings", x, 24, 300, 26, TEXT)
+    draw_rect(x, 92, w, 96, 14, CARD)
+    title("Memory for Minecraft", x + 24, 104, w - 240, 16, TEXT)
+    label("4 GB suits most people. Many mods may need 6 or 8.", x + 24, 134, w - 230, 14, DIM)
+    let bx = x + w - 194
+    if ui.button("less", "-", bx, 121, 40, 38, if app.set.memory > 2 { 0 } else { 3 }) {
+        app.set.memory -= 1
+        app.keep()
+    }
+    draw_text_raw("{app.set.memory} GB", bx + 44, 120, 82, 38, 17, true, 1, false, TEXT)
+    if ui.button("more", "+", bx + 130, 121, 40, 38, if app.set.memory < 32 { 0 } else { 3 }) {
+        app.set.memory += 1
+        app.keep()
+    }
+    draw_rect(x, 200, w, 96, 14, CARD)
+    title("Launcher files", x + 24, 212, w - 200, 16, TEXT)
+    label(app.root, x + 24, 242, w - 190, 14, DIM)
+    if ui.button("root", "Open folder", x + w - 144, 229, 120, 38, 0) { open_folder(app.root) }
+}
+
+/// `show` is false for a frame that only finds out what was clicked.
+vow draw(ui: edit Ui, app: edit App, show: Bool) uses Window, Thread, File, Env, Process, Network, Clock {
+    if !frame_begin(edit ui.w, edit ui.h, BACK) { return }
+    ui.next_frame()
+    ui.sidebar(edit app)
+    when app.page.clone() {
+        "Mods" => ui.mods_page(edit app)
+        "Versions" => ui.versions_page(edit app)
+        "Account" => ui.account_page(edit app)
+        "Settings" => ui.settings_page(edit app)
+        _ => ui.play_page(edit app)
+    }
+    if app.trouble != "" {
+        draw_rect(216, ui.h - 60, ui.w - 232, 46, 10, LINE)
+        label(app.trouble, 232, ui.h - 52, ui.w - 380, 14, RED)
+        if ui.button("dismiss", "Close", ui.w - 104, ui.h - 54, 80, 34, 0) { app.trouble = "" }
+    }
+    if show { frame_end() }
+    ui.clicked = false
+    ui.wheel = 0
+    ui.typed = ""
+    ui.go = false
+}
+
+vow run_launcher(root: String, minecraft: String, hosts: Hosts, sv: Services) uses Window, Thread, File, Env, Process, Network, Clock {
+    if !window_open("Vow Launcher", 1120, 700, ICON) { panic("cannot open a window") }
+    make_dirs(root)
+    let notes: Channel<Note> = channel(100000)
+    let set = load_settings(root)
+    var app = App {
+        root: root.clone(), minecraft: minecraft.clone(), hosts: hosts.clone(), sv: sv.clone(), page: "Play", notes: notes.clone(), tasks: [],
+        account: load_account(root), face: 0, code: None, signing: false, approved: false, other: false, renewing: false, look: 0, sign_stop: channel(1), sign_error: "",
+        busy: false, play_stop: channel(1), step: "", done: 0, total: 0, play_error: "", crashed: false, process: 0,
+        games: [], fabric: true, making: false, make_error: "",
+        mods: [], mods_of: "", wrong: [], query: "", search: 0, searching: false, searched: "\n", hits: [], index: Null, adding: "", mod_error: "", trouble: "",
+        images: new_map(), tab: 0, local_mods: [], best: "", copying: false, copy_note: "", converting: "", converted: None, source: "", converted_to: "",
+        set: set,
+    }
+    let first = app.set.instances.len() == 0
+    app.tasks.push(spawn do_games(notes.clone(), root.clone(), hosts.clone(), first))
+    when app.account.clone() {
+        Some(a) => if a.skin != "" { app.tasks.push(spawn do_skin(notes.clone(), a.skin.clone())) }
+        None => {}
+    }
+    app.tasks.push(spawn do_local(notes.clone(), minecraft.clone()))
+    app.refresh_mods()
+    var ui = new_ui()
+    var dirty = true
+    while true {
+        if dirty {
+            // Twice: a click may change what was drawn before it.
+            draw(edit ui, edit app, false)
+            draw(edit ui, edit app, true)
+            dirty = false
+        }
+        var kind = 0
+        var x = 0
+        var y = 0
+        var text = ""
+        if window_event(50, edit kind, edit x, edit y, edit text) {
+            dirty = kind != 2
+            when kind {
+                1 => {
+                    ui.clicked = true
+                    ui.mx = x
+                    ui.my = y
+                }
+                3 => {
+                    ui.mx = x
+                    ui.my = y
+                }
+                4 => ui.wheel = y
+                5 => {
+                    let field = ui.focus == "query"
+                    if text == "\t" {
+                        ui.tab = true
+                    } else if !field && (text == "\r" || text == " ") {
+                        ui.go = true
+                    } else {
+                        ui.typed = text
+                    }
+                }
+                8 => exit(0)
+                _ => {}
+            }
+        }
+        while true {
+            when app.notes.try_receive() {
+                Some(n) => {
+                    app.take_note(n)
+                    dirty = true
+                }
+                None => break
+            }
+        }
+        app.keep_signed_in()
+        if app.process != 0 {
+            let code = exit_code(app.process)
+            if code != -1 {
+                app.process = 0
+                dirty = true
+                if code != 0 {
+                    app.play_error = "Minecraft stopped with error {code}. The end of its log usually says why."
+                    app.crashed = true
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,335 @@
+// JSON the way the converter needs it: read strictly, with the names of every
+// object in order, and changed in place. Part of a port of Horizon's
+// `horizon-port-pack`; see README.md for its licence.
+import "../lib/json.vow"
+
+// ---- making values ----
+
+vow str(s: String) -> Json { JString(s.clone()) }
+vow int(n: Int) -> Json { JNumber("{n}") }
+vow kv(name: String, value: take Json) -> Member { Member { name: name.clone(), value: value } }
+/// An object with its names in order.
+vow made(ms: take List<Member>) -> Json {
+    var out = ms
+    out.sort_by(|a, b| a.name < b.name)
+    JObject(out)
+}
+vow strs(xs: List<String>) -> Json { JList(xs.map(|x| str(x))) }
+vow counts(m: Map<String, Int>) -> Json {
+    var ms: List<Member> = []
+    for i, k in m.keys { ms.push(kv(k, int(m.values[i]))) }
+    made(ms)
+}
+
+// ---- looking ----
+
+vow is_text(j: Json) -> Bool { when j { JString(_) => true, _ => false } }
+vow is_list(j: Json) -> Bool { when j { JList(_) => true, _ => false } }
+vow is_object(j: Json) -> Bool { when j { JObject(_) => true, _ => false } }
+vow is_number(j: Json) -> Bool { when j { JNumber(_) => true, _ => false } }
+vow is_null(j: Json) -> Bool { when j { Null => true, _ => false } }
+/// The text itself, or "" for anything that is not text.
+vow word(j: Json) -> String { when j { JString(s) => s.clone(), _ => "" } }
+vow word_at(j: Json, name: String) -> String {
+    when j {
+        JObject(ms) => { for m in ms { if m.name == name { return m.value.word() } } }
+        _ => {}
+    }
+    ""
+}
+vow names(j: Json) -> List<String> { when j { JObject(ms) => ms.map(|m| m.name.clone()), _ => [] } }
+vow is_word(j: Json, s: String) -> Bool { when j { JString(t) => t == s, _ => false } }
+vow is_true(j: Json) -> Bool { when j { JBool(b) => b, _ => false } }
+/// A whole number, written as one.
+vow whole_number(j: Json) -> Option<Int> { when j { JNumber(n) => parse_int(n), _ => None } }
+vow real_number(j: Json) -> Option<Float> { when j { JNumber(n) => parse_float(n), _ => None } }
+/// What a list or an object holds.
+vow size(j: Json) -> Int { when j { JList(xs) => xs.len(), JObject(ms) => ms.len(), _ => 0 } }
+
+// ---- changing ----
+
+/// Takes a member out.
+vow pull(j: edit Json, name: String) -> Option<Json> {
+    when edit j {
+        JObject(ms) => {
+            for i in 0..ms.len() {
+                if ms[i].name == name {
+                    let v = replace(edit ms[i].value, Null)
+                    ms.remove(i)
+                    return Some(v)
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+/// Sets a member, keeping the names in order. Nothing becomes an object.
+vow put(j: edit Json, name: String, value: take Json) {
+    if is_null(j) { j = JObject([]) }
+    when edit j {
+        JObject(ms) => {
+            var i = 0
+            while i < ms.len() && ms[i].name < name { i += 1 }
+            if i < ms.len() && ms[i].name == name {
+                ms[i].value = value
+                return
+            }
+            ms.push(Member { name: name.clone(), value: value })
+            var k = ms.len() - 1
+            while k > i {
+                ms.swap(k, k - 1)
+                k -= 1
+            }
+        }
+        _ => {}
+    }
+}
+/// Changes a member with `f`, if there is one; what `f` says, or false.
+vow change(j: edit Json, name: String, f: edit vow(edit Json) -> Bool) -> Bool {
+    when edit j {
+        JObject(ms) => { for m in edit ms { if m.name == name { return f(edit m.value) } } }
+        _ => {}
+    }
+    false
+}
+/// Changes everything in a list or object; whether `f` said so for any.
+vow change_all(j: edit Json, f: edit vow(edit Json) -> Bool) -> Bool {
+    var any = false
+    when edit j {
+        JList(xs) => { for x in edit xs { if f(edit x) { any = true } } }
+        JObject(ms) => { for m in edit ms { if f(edit m.value) { any = true } } }
+        _ => {}
+    }
+    any
+}
+vow count(m: edit Map<String, Int>, key: String) { m.count_by(key, 1) }
+vow count_by(m: edit Map<String, Int>, key: String, n: Int) {
+    when m.index_of(key) {
+        Some(i) => { m.values[i] += n }
+        None => m.insert(key.clone(), n)
+    }
+}
+vow total(m: Map<String, Int>) -> Int { m.values.fold(0, |a, n| a + n) }
+
+// ---- reading ----
+
+vow bare(id: String) -> String { without(id, "minecraft:") }
+/// `s` without `start`, if it starts with it.
+vow without(s: String, start: String) -> String { if s.starts_with(start) { s.slice(start.len(), s.len()) } else { s.clone() } }
+vow after(s: String, start: String) -> Option<String> { if s.starts_with(start) { Some(s.slice(start.len(), s.len())) } else { None } }
+vow before_end(s: String, end: String) -> Option<String> {
+    if s.len() >= end.len() && s.has_at(s.len() - end.len(), end) { Some(s.slice(0, s.len() - end.len())) } else { None }
+}
+vow ending(s: String, end: String) -> Bool { is_some(before_end(s, end)) }
+record Halves { a: String, b: String }
+vow cut(s: String, at: String) -> Option<Halves> {
+    when s.find(at, 0) {
+        Some(i) => Some(Halves { a: s.slice(0, i), b: s.slice(i + at.len(), s.len()) })
+        None => None
+    }
+}
+/// The namespace of an id, or "" without one.
+vow space_of(id: String) -> String { when cut(id, ":") { Some(h) => h.a.clone(), None => "" } }
+vow last_part(s: String, by: String) -> String {
+    let parts = s.split(by)
+    parts[parts.len() - 1].clone()
+}
+
+vow valid_utf8(s: String) -> Bool {
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        let n = if c < 0x80 { 1 } else if c >= 0xC2 && c < 0xE0 { 2 } else if c >= 0xE0 && c < 0xF0 { 3 } else if c >= 0xF0 && c < 0xF5 { 4 } else { return false }
+        if i + n > s.len() { return false }
+        for k in 1..n { if s[i + k] >> 6 != 2 { return false } }
+        if n > 2 {
+            let d = s[i + 1]
+            if (c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F) { return false }
+        }
+        i += n
+    }
+    true
+}
+
+/// The digits of a number and how many of them come before the point.
+record Digits { minus: Bool, digits: String, point: Int }
+vow digits_of(text: String) -> Digits {
+    var d = Digits { minus: false, digits: "", point: 0 }
+    var seen = false
+    var i = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '-' {
+            d.minus = true
+        } else if c == '.' {
+            seen = true
+        } else if c == 'e' || c == 'E' {
+            d.point += parse_int(without(text.slice(i + 1, text.len()), "+")).unwrap_or(0)
+            break
+        } else {
+            if d.digits != "" || c != '0' {
+                d.digits.push(c)
+                if !seen { d.point += 1 }
+            } else if seen {
+                d.point -= 1
+            }
+        }
+        i += 1
+    }
+    while d.digits.len() > 0 && d.digits[d.digits.len() - 1] == '0' { d.digits = d.digits.slice(0, d.digits.len() - 1) }
+    d
+}
+/// As Rust writes it: 0.5, 100.0, 1e16, 1.5e-7.
+vow show_digits(d: Digits) -> String {
+    let sign = if d.minus { "-" } else { "" }
+    let n = d.digits.len()
+    if n == 0 { return "{sign}0.0" }
+    if d.point > 16 || d.point <= -5 {
+        let rest = if n > 1 { ".{d.digits.slice(1, n)}" } else { "" }
+        return "{sign}{d.digits.slice(0, 1)}{rest}e{if d.point > 1 { "+" } else { "" }}{d.point - 1}"
+    }
+    if d.point <= 0 { return "{sign}0.{filled(-d.point, "0").join("")}{d.digits}" }
+    if d.point >= n { return "{sign}{d.digits}{filled(d.point - n, "0").join("")}.0" }
+    "{sign}{d.digits.slice(0, d.point)}.{d.digits.slice(d.point, n)}"
+}
+vow show_float(x: Float) -> String { show_digits(digits_of("{x}")) }
+/// The shortest text that is still the same 32-bit number.
+vow show_single(x: Float) -> String {
+    let want = to_single(x)
+    let all = digits_of("{want}")
+    for n in 1..all.digits.len() {
+        var d = digits_of("{want}")
+        // Rounds to `n` digits.
+        let up = d.digits[n] >= '5'
+        var short = parse_int(d.digits.slice(0, n)).unwrap_or(0)
+        if up { short += 1 }
+        let text = "{short}"
+        d.point += text.len() - n
+        d.digits = text
+        let shown = show_digits(d)
+        if to_single(parse_float(shown).unwrap_or(0.0)) == want { return show_digits(digits_of(shown)) }
+    }
+    show_digits(all)
+}
+
+/// Puts names in order and numbers in one form; false if it is not proper JSON.
+vow tidy(j: edit Json) -> Bool {
+    when edit j {
+        JNumber(n) => {
+            if !proper_number(n) { return false }
+            if n.contains(".") || n.contains("e") || n.contains("E") || n == "-0" || (n.len() > 18 && !is_some(parse_int(n)) && !fits_u64(n)) {
+                let x = parse_float(n).unwrap_or(0.0)
+                if abs(x) > 1.7976931348623157e308 { return false }
+                n = show_float(x)
+            }
+        }
+        JString(s) => { return valid_utf8(s) }
+        JList(xs) => { for x in edit xs { if !tidy(edit x) { return false } } }
+        JObject(ms) => {
+            for m in edit ms { if !valid_utf8(m.name) || !tidy(edit m.value) { return false } }
+            var sorted = true
+            for i in 1..ms.len() { if !(ms[i - 1].name < ms[i].name) { sorted = false } }
+            if !sorted {
+                // Of two with one name, the later counts.
+                var kept = JObject([])
+                for m in ms { put(edit kept, m.name, m.value.clone()) }
+                when kept { JObject(ks) => { ms = ks.clone() }, _ => {} }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+vow fits_u64(n: String) -> Bool { n[0] != '-' && (n.len() < 20 || (n.len() == 20 && !("18446744073709551615" < n))) }
+vow proper_number(n: String) -> Bool {
+    var i = if n[0] == '-' { 1 } else { 0 }
+    let start = i
+    while i < n.len() && is_digit(n[i]) { i += 1 }
+    if i == start || (n[start] == '0' && i > start + 1) { return false }
+    if i < n.len() && n[i] == '.' {
+        let dot = i + 1
+        i = dot
+        while i < n.len() && is_digit(n[i]) { i += 1 }
+        if i == dot { return false }
+    }
+    if i < n.len() && (n[i] == 'e' || n[i] == 'E') {
+        i += 1
+        if i < n.len() && (n[i] == '+' || n[i] == '-') { i += 1 }
+        let digits = i
+        while i < n.len() && is_digit(n[i]) { i += 1 }
+        if i == digits { return false }
+    }
+    i == n.len()
+}
+/// Text may not hold line breaks and the like unless they are escaped.
+vow has_raw_control(s: String) -> Bool {
+    var quoted = false
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        if quoted {
+            if c < 32 { return true }
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        }
+        i += 1
+    }
+    false
+}
+vow strict_json(s: String) -> Option<Json> {
+    if s.starts_with("\{") || s.len() > 0 {
+        if s[0] == 0xEF || has_raw_control(s) { return None }
+    }
+    when take parse_json(s) {
+        Ok(j) => {
+            var v = j
+            if tidy(edit v) { Some(v) } else { None }
+        }
+        Err(_) => None
+    }
+}
+vow without_mark(s: String) -> String { if s.len() > 2 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { s.slice(3, s.len()) } else { s.clone() } }
+/// Also takes comments, as Minecraft does.
+vow lenient_json(s: String) -> Option<Json> {
+    let t = without_mark(s)
+    when take strict_json(t) {
+        Some(j) => Some(j)
+        None => strict_json(without_comments(t))
+    }
+}
+/// Without `//`, `#` and `/* */` outside text.
+vow without_comments(s: String) -> String {
+    var out = ""
+    var i = 0
+    var quoted = false
+    while i < s.len() {
+        let c = s[i]
+        if quoted {
+            out.push(c)
+            if c == '\\' {
+                if i + 1 < s.len() { out.push(s[i + 1]) }
+                i += 1
+            } else if c == '"' {
+                quoted = false
+            }
+            i += 1
+        } else if c == '"' {
+            quoted = true
+            out.push(c)
+            i += 1
+        } else if s.has_at(i, "//") || c == '#' {
+            while i < s.len() && s[i] != '\n' { i += 1 }
+        } else if s.has_at(i, "/*") {
+            i += 2
+            while i < s.len() && !s.has_at(i, "*/") { i += 1 }
+            i += 2
+            out.push(' ')
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    out
+}

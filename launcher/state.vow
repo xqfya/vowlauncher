@@ -1,0 +1,72 @@
+// What the launcher remembers, and what background work reports.
+import "../port/check.vow"
+
+/// A game folder of its own, with its own mods and worlds.
+record Instance { name: String, folder: String, game: String, loader: String }
+
+record Settings { memory: Int, selected: Int, instances: List<Instance> }
+
+/// Messages from background threads to the window.
+choice Note {
+    Step(String)
+    Progress(Int, Int)
+    ShowCode(Code)
+    /// The player said yes on Microsoft's page.
+    Approved
+    SignedIn(Account)
+    /// The account again, renewed in the background.
+    Renewed(Account)
+    RenewFailed
+    SignInFailed(String)
+    Skin(String)
+    Games(List<Game>)
+    Found(Int, List<Hit>)
+    SearchFailed(Int, String)
+    Mods(String, List<Mod>)
+    ModAdded(String)
+    ModFailed(String)
+    Made(Instance)
+    MakeFailed(String)
+    Started(Int)
+    PlayFailed(String)
+    Trouble(String)
+    /// A picture for a mod: its address, and the bytes.
+    Icon(String, String)
+    /// The mods in the ordinary Minecraft folder.
+    Local(List<Mod>)
+    Copied(Int)
+    CopyFailed(String)
+    /// How it went for Horizon, what its code became, and the folder.
+    Converted(Check, String, String)
+    ConvertFailed(String)
+}
+
+vow load_settings(root: String) -> Settings uses File {
+    let j = parse_json(read_file("{root}/settings.json").text_or_empty()).unwrap_or_null()
+    var s = Settings { memory: j.at("memory").number(), selected: j.at("selected").number(), instances: [] }
+    if s.memory < 1 || s.memory > 64 { s.memory = 4 }
+    for i in j.at("instances").items() {
+        let x = Instance { name: i.text_at("name"), folder: i.text_at("folder"), game: i.text_at("game"), loader: i.text_at("loader") }
+        if safe_path(x.folder) && safe_path(x.game) { s.instances.push(x) }
+    }
+    if s.selected < 0 || s.selected >= s.instances.len() { s.selected = 0 }
+    s
+}
+vow save_settings(root: String, s: Settings) -> Result<Unit, String> uses File, Env {
+    let list = s.instances.map(|i| object([field("name", i.name), field("folder", i.folder), field("game", i.game), field("loader", i.loader)]))
+    save_file("{root}/settings.json", show_json(object([
+        Member { name: "memory", value: JNumber("{s.memory}") },
+        Member { name: "selected", value: JNumber("{s.selected}") },
+        Member { name: "instances", value: JList(list) },
+    ])))
+}
+/// A new instance on the newest Fabric for `game` (or without Fabric).
+vow make_instance(root: String, hosts: Hosts, game: String, fabric: Bool, taken: List<String>) -> Result<Instance, String> uses Network, File, Env, Clock {
+    let loader = if fabric { newest_loader(root, hosts, game)? } else { "" }
+    let kind = if fabric { "Fabric" } else { "Minecraft" }
+    var n = 1
+    while taken.contains(if n == 1 { "{kind} {game}" } else { "{kind} {game} ({n})" }) { n += 1 }
+    let name = if n == 1 { "{kind} {game}" } else { "{kind} {game} ({n})" }
+    make_dirs("{root}/instances/{name}/mods")
+    Ok(Instance { name: name.clone(), folder: name, game: game.clone(), loader: loader })
+}

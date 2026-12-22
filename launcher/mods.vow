@@ -1,0 +1,278 @@
+// Fabric's side of mods, in Vow: reads each jar's fabric.mod.json, works out
+// whether everything a mod needs is there, and gets mods from Modrinth.
+
+record Need { id: String, versions: List<String> }
+record Mod {
+    file: String
+    id: String
+    name: String
+    version: String
+    enabled: Bool
+    needs: List<Need>
+    breaks: List<Need>
+    /// Other ids it stands for, and the mods packed inside it.
+    gives: List<Need>
+    note: String
+    /// The bytes of its picture, or "".
+    icon: String
+}
+
+vow needs_of(j: Json) -> List<Need> {
+    var out: List<Need> = []
+    when j {
+        JObject(ms) => {
+            for m in ms {
+                var vs: List<String> = []
+                if m.value.text() != "" { vs.push(m.value.text()) }
+                for v in m.value.items() { vs.push(v.text()) }
+                out.push(Need { id: m.name.clone(), versions: vs })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+/// Reads a mod from the bytes of its jar.
+vow mod_of(jar: String, file: String, depth: Int) -> Mod {
+    let j = parse_json(zip_file(jar, "fabric.mod.json").unwrap_or("")).unwrap_or_null()
+    var m = Mod { file: file.clone(), id: j.text_at("id"), name: j.text_at("name"), version: j.text_at("version"), enabled: !file.ends_with(".disabled"), needs: needs_of(j.at("depends")), breaks: needs_of(j.at("breaks")), gives: [], note: "", icon: "" }
+    m.name = m.name.replace_all("\n", " ")
+    if m.name == "" { m.name = if m.id != "" { m.id.clone() } else { file.clone() } }
+    if m.id == "" {
+        m.note = "Not a Fabric mod"
+        return m
+    }
+    for p in j.at("provides").items() { m.gives.push(Need { id: p.text(), versions: [m.version.clone()] }) }
+    if depth == 0 {
+        // Either one path, or one for each size; the last is the largest.
+        var icon = j.text_at("icon")
+        when j.at("icon") { JObject(ms) => { for i in ms { icon = i.value.text() } }, _ => {} }
+        if icon.starts_with("./") { icon = icon.slice(2, icon.len()) }
+        if icon != "" { m.icon = zip_file(jar, icon).unwrap_or("") }
+    }
+    if depth < 4 {
+        for inner in j.at("jars").items() {
+            let i = mod_of(zip_file(jar, inner.text_at("file")).unwrap_or(""), "", depth + 1)
+            if i.id != "" { m.gives.push(Need { id: i.id.clone(), versions: [i.version.clone()] }) }
+            for g in i.gives { m.gives.push(g.clone()) }
+        }
+    }
+    m
+}
+vow read_mods(folder: String) -> List<Mod> uses File, Thread {
+    var out: List<Mod> = []
+    for n in list_dir("{folder}/mods") {
+        if n.ends_with(".jar") || n.ends_with(".jar.disabled") { out.push(Mod { file: n.clone(), id: "", name: "", version: "", enabled: true, needs: [], breaks: [], gives: [], note: "", icon: "" }) }
+    }
+    for m in parallel edit out { m = mod_of(read_file("{folder}/mods/{m.file}").text_or_empty(), m.file, 0) }
+    out.sort_by(|a, b| a.name < b.name)
+    out
+}
+
+/// What stops these mods from loading, in plain words.
+vow problems(mods: List<Mod>, game: String, loader: String) -> List<String> {
+    var have: List<Need> = [Need { id: "minecraft", versions: [game.clone()] }, Need { id: "fabricloader", versions: [loader.clone()] }]
+    // Fabric Loader brings these; it checks their versions itself.
+    for id in ["java", "mixinextras", "mixin", "fabric-loader"] { have.push(Need { id: id.clone(), versions: [""] }) }
+    var out: List<String> = []
+    for m in mods {
+        if !m.enabled || m.id == "" { continue }
+        if have.any(|h| h.id == m.id) && mods.any(|o| o.enabled && o.id == m.id && o.file != m.file && o.file < m.file) { out.push("{m.name} is there twice. Turn one off.") }
+        have.push(Need { id: m.id.clone(), versions: [m.version.clone()] })
+        for g in m.gives { have.push(g.clone()) }
+    }
+    for m in mods {
+        if !m.enabled { continue }
+        for n in m.needs {
+            if !have.any(|h| h.id == n.id) {
+                out.push("{m.name} needs the mod \"{n.id}\", which is not installed.")
+            } else if !have.any(|h| h.id == n.id && fits_any(h.versions[0], n.versions)) {
+                out.push("{m.name} needs {wanted(n.id)} {n.versions.join(" or ")}, but {version_of(have, n.id)} is installed.")
+            }
+        }
+        for n in m.breaks {
+            if have.any(|h| h.id == n.id && h.versions[0] != "" && fits_any(h.versions[0], n.versions)) { out.push("{m.name} does not work with {wanted(n.id)} {version_of(have, n.id)}.") }
+        }
+    }
+    out
+}
+vow wanted(id: String) -> String { when id { "minecraft" => "Minecraft", "fabricloader" => "Fabric Loader", _ => id.clone() } }
+vow version_of(have: List<Need>, id: String) -> String {
+    for h in have { if h.id == id { return h.versions[0].clone() } }
+    ""
+}
+
+// ---- versions, by Fabric's rules ----
+
+/// The numbers of "1.20.4-rc.1+build", or none if it is not such a version.
+vow version_numbers(v: String) -> List<Int> {
+    let core = v.split("+")[0].split("-")[0].clone()
+    var out: List<Int> = []
+    for part in core.split(".") {
+        when parse_int(part) {
+            Some(n) => out.push(n)
+            None => {
+                if part == "x" || part == "X" || part == "*" { return out }
+                return []
+            }
+        }
+    }
+    out
+}
+vow after_dash(v: String) -> String {
+    let core = v.split("+")[0].clone()
+    when core.find("-", 0) { Some(i) => core.slice(i + 1, core.len()), None => "" }
+}
+vow compare_versions(a: String, b: String) -> Int {
+    let x = version_numbers(a)
+    let y = version_numbers(b)
+    for i in 0..max(x.len(), y.len()) {
+        let p = if i < x.len() { x[i] } else { 0 }
+        let q = if i < y.len() { y[i] } else { 0 }
+        if p != q { return p - q }
+    }
+    // 1.0-beta comes before 1.0; an empty ending ("1.0-") before every beta.
+    let ap = a.split("+")[0].contains("-")
+    let bp = b.split("+")[0].contains("-")
+    if ap != bp { return if ap { -1 } else { 1 } }
+    let xs = after_dash(a).split(".")
+    let ys = after_dash(b).split(".")
+    for i in 0..max(xs.len(), ys.len()) {
+        if i >= xs.len() { return -1 }
+        if i >= ys.len() { return 1 }
+        if xs[i] == ys[i] { continue }
+        let m = parse_int(xs[i])
+        let n = parse_int(ys[i])
+        if is_some(m) && is_some(n) { return m.unwrap_or(0) - n.unwrap_or(0) }
+        if is_some(m) != is_some(n) { return if is_some(m) { -1 } else { 1 } }
+        return if xs[i] < ys[i] { -1 } else { 1 }
+    }
+    0
+}
+/// Whether `v` satisfies one of `rules`. No rules means any version.
+vow fits_any(v: String, rules: List<String>) -> Bool { v == "" || rules.len() == 0 || rules.any(|r| fits(v, r)) }
+/// One rule, such as ">=1.20 <1.21", "~1.20.1", "^2.0", "1.20.x" or "*".
+vow fits(v: String, rule: String) -> Bool {
+    // A version without numbers only fits rules that Fabric compares as text.
+    for r in rule.trim().split(" ") {
+        if r == "" || r == "*" { continue }
+        var op = ""
+        for o in [">=", "<=", ">", "<", "=", "~", "^"] { if op == "" && r.starts_with(o) { op = o.clone() } }
+        let want = r.slice(op.len(), r.len())
+        let w = version_numbers(want)
+        let have = version_numbers(v)
+        if w.len() == 0 || have.len() == 0 {
+            if v != want && (op == "" || op == "=") { return false }
+            continue
+        }
+        let c = compare_versions(v, want)
+        let wild = want.ends_with(".x") || want.ends_with(".X") || want.ends_with(".*")
+        let ok = when op {
+            ">=" => c >= 0
+            "<=" => c <= 0
+            ">" => c > 0
+            "<" => c < 0
+            "~" => c >= 0 && same_start(have, w, min(2, w.len()))
+            "^" => c >= 0 && same_start(have, w, 1)
+            _ => if wild { same_start(have, w, w.len()) } else { c == 0 }
+        }
+        if !ok { return false }
+    }
+    true
+}
+vow same_start(a: List<Int>, b: List<Int>, n: Int) -> Bool {
+    for i in 0..n { if (if i < a.len() { a[i] } else { 0 }) != b[i] { return false } }
+    true
+}
+
+// ---- mods from the ordinary Minecraft folder ----
+
+/// Whether a mod says it works with this version of the game.
+vow for_game(m: Mod, game: String) -> Bool { m.id != "" && m.needs.all(|n| n.id != "minecraft" || fits_any(game, n.versions)) }
+/// The version that most of the mods are for: the newest, if several tie.
+vow best_game(mods: List<Mod>, games: List<Game>) -> String {
+    var best = ""
+    var most = 0
+    for g in games {
+        var n = 0
+        for m in mods { if m.needs.any(|x| x.id == "minecraft") && for_game(m, g.id) { n += 1 } }
+        if n > most {
+            most = n
+            best = g.id.clone()
+        }
+    }
+    best
+}
+/// Whether two names are the same but for spaces, signs and capitals.
+vow same_name(a: String, b: String) -> Bool { bare_name(a) == bare_name(b) }
+vow bare_name(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() {
+        if is_alpha(s[i]) || is_digit(s[i]) || s[i] >= 0x80 { out.push(if s[i] >= 'A' && s[i] <= 'Z' { s[i] + 32 } else { s[i] }) }
+    }
+    out
+}
+vow has_mod(mods: List<Mod>, id: String) -> Bool { mods.any(|m| m.id == id) }
+/// Copies mods into an instance, leaving the originals alone. Skips those that
+/// are there already. Gives how many it copied.
+vow copy_mods(from: String, to: String, mods: List<Mod>) -> Result<Int, String> uses File, Env, Thread {
+    var have = read_mods(to)
+    var n = 0
+    for m in mods {
+        if has_mod(have, m.id) { continue }
+        save_file("{to}/mods/{m.file}", read_file("{from}/mods/{m.file}")?)?
+        have.push(m.clone())
+        n += 1
+    }
+    Ok(n)
+}
+
+// ---- Modrinth ----
+
+record Hit { id: String, title: String, about: String, author: String, downloads: Int, color: Int, icon: String }
+
+vow search_mods(hosts: Hosts, query: String, game: String) -> Result<List<Hit>, String> uses Network, Clock {
+    let facets = url_encode("[[\"categories:fabric\"],[\"versions:{game}\"],[\"project_type:mod\"]]")
+    let j = parse_json(get_url("{hosts.modrinth}/v2/search?limit=30&query={url_encode(query)}&facets={facets}")?)?
+    Ok(j.at("hits").items().map(|h| Hit { id: h.text_at("project_id"), title: h.text_at("title"), about: h.text_at("description"), author: h.text_at("author"), downloads: h.at("downloads").number(), color: h.at("color").number(), icon: h.text_at("icon_url") }))
+}
+
+vow object_size(j: Json) -> Option<Int> { when j { JObject(ms) => Some(ms.len()), _ => None } }
+/// Mods that came from Modrinth: project id to file name.
+vow mod_index(folder: String) -> Json uses File {
+    let j = parse_json(read_file("{folder}/mods.json").text_or_empty()).unwrap_or_null()
+    if is_some(j.object_size()) { j } else { object([]) }
+}
+/// Installs a mod and the mods it requires. Gives their names.
+vow add_mod(hosts: Hosts, folder: String, project: String, game: String) -> Result<List<String>, String> uses Network, File, Env, Clock {
+    var index = mod_index(folder)
+    var todo = [project.clone()]
+    var seen: List<String> = []
+    var added: List<String> = []
+    while todo.len() > 0 {
+        let id = todo.take_last()
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        let old = index.text_at(id)
+        if id != project && old != "" && (file_exists("{folder}/mods/{old}")) { continue }
+        let found = parse_json(get_url("{hosts.modrinth}/v2/project/{url_encode(id)}/version?loaders=%5B%22fabric%22%5D&game_versions=%5B%22{url_encode(game)}%22%5D")?)?.items()
+        if found.len() == 0 { return Err("A mod this one needs has no version for Minecraft {game}.") }
+        var pick = 0
+        for i, v in found { if v.text_at("version_type") == "release" && found[pick].text_at("version_type") != "release" { pick = i } }
+        let files = found[pick].at("files").items()
+        if files.len() == 0 { return Err("Modrinth lists no file for this mod.") }
+        let f = files[files.position(|f| f.at("primary").truth()).unwrap_or(0)].clone()
+        let name = f.text_at("filename")
+        if !safe_path(name) || name.contains("/") || !name.ends_with(".jar") { return Err("Modrinth lists a file with an odd name.") }
+        if f.at("hashes").text_at("sha1") == "" { return Err("Modrinth lists no checksum for {name}.") }
+        fetch_file(Get { path: "{folder}/mods/{name}", url: f.text_at("url"), sha1: f.at("hashes").text_at("sha1"), size: known_size(f) })?
+        if old != "" && old != name && safe_path(old) { remove_file("{folder}/mods/{old}") }
+        index.set(id, JString(name.clone()))
+        added.push(name.clone())
+        save_file("{folder}/mods.json", show_json(index))?
+        for d in found[pick].at("dependencies").items() {
+            if d.text_at("dependency_type") == "required" && d.text_at("project_id") != "" { todo.push(d.text_at("project_id")) }
+        }
+    }
+    Ok(added)
+}

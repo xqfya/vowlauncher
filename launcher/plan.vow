@@ -1,0 +1,18 @@
+// Prints what a version needs, without downloading the game itself.
+// vow run launcher/plan.vow <folder> <game> [loader]
+import "core.vow"
+
+vow main() uses Console, File, Env, Network, Clock {
+    let a = args()
+    when make_plan(a[0], live_hosts(), a[1], if a.len() > 2 { a[2].clone() } else { "" }) {
+        Ok(p) => {
+            print("main {p.main_class}\njava {p.java}\nassets {p.assets}")
+            for x in p.jvm { print("jvm {x}") }
+            for x in p.game { print("game {x}") }
+            for x in p.classpath { print("cp {x}") }
+            for x in p.natives { print("native {x}") }
+            for f in p.files { print("file {f.path} {f.sha1} {f.size} {f.url}") }
+        }
+        Err(e) => print("error {e}")
+    }
+}
